@@ -27,9 +27,12 @@ if ($Arch -eq 'arm64') {
         $tgtArgs = @()
         $rcArgs  = @()
     } else {
-        # Cross-compile ARM64 from x64 Windows host using CLANG64 host LLVM + CLANGARM64 sysroot
+        # Cross-compile ARM64 from x64 Windows host using CLANG64 host LLVM + CLANGARM64 sysroot & resource-dir
         $bin     = Join-Path $msys 'clang64\bin'
+        $resBase = Join-Path $msys 'clangarm64\lib\clang'
+        $resDir  = if (Test-Path $resBase) { (Get-ChildItem $resBase -Directory | Select-Object -First 1).FullName -replace '\\','/' } else { '' }
         $tgtArgs = @('--target=aarch64-w64-windows-gnu', "--sysroot=$sysroot", '-fuse-ld=lld')
+        if ($resDir) { $tgtArgs += "-resource-dir=$resDir" }
         $rcArgs  = @('--target=aarch64-w64-mingw32')
     }
     $cc      = Join-Path $bin 'clang.exe'

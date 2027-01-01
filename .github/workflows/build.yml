@@ -83,7 +83,7 @@ jobs:
 
   macos-universal:
     name: macOS Universal2 (Apple Silicon + Intel .pkg)
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
