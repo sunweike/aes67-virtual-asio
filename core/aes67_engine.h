@@ -22,6 +22,7 @@ Aes67Shm    *aes67_engine_shm(Aes67Engine *eng);
 
 /* Safe speaker test tone helper (channel = -1 disables; gain_db hard-clamped <= -20 dBFS). */
 void         aes67_engine_set_test_tone(Aes67Engine *eng, int channel, int mode, float gain_db);
+void         aes67_engine_set_preamp(Aes67Engine *eng, float vol_db, float max_db, int mute, int dim);
 void         aes67_engine_reset_stats(Aes67Engine *eng);
 void         aes67_engine_get_decoder_ip(Aes67Engine *eng, char *out, int out_sz);
 int          aes67_engine_get_flows(const Aes67Engine *eng, Aes67SapFlow *out_flows, int max_flows,

@@ -45,7 +45,19 @@ typedef struct Aes67Config {
     int     tx_offset_us;         /* -500..+500 us */
     int     auto_start_engine;    /* 1=start engine on launch */
     int     start_minimized;      /* 0=show window, 1=tray only */
+
+    /* Studio Digital Preamp & Local VisionMPV Control API */
+    float   master_vol_db;        /* -80.0 .. 0.0 dB (default -6.0 dB safe start or 0.0 dB) */
+    float   max_vol_db;           /* -36.0 .. 0.0 dB pure power-amp safety ceiling (default 0.0 dB) */
+    int     master_mute;          /* 0 / 1 */
+    int     media_keys_enabled;   /* 1=intercept global Vol+/Vol-/Mute keys for preamp */
+    int     api_enabled;          /* 1=enable local 127.0.0.1 HTTP JSON API for VisionMPV */
+    int     api_port;             /* default 18670 */
 } Aes67Config;
+
+/* Convert between perceptual 0..100% slider and studio dB (-80.0 .. 0.0 dB, 50% = -12.04 dB) */
+float aes67_vol_pct_to_db(float pct);
+float aes67_vol_db_to_pct(float db);
 
 void aes67_config_defaults(Aes67Config *cfg);
 void aes67_config_sanitize(Aes67Config *cfg);

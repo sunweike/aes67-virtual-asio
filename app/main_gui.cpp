@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "../core/aes67_api.h"
 #include "../core/aes67_config.h"
 #include "../core/aes67_engine.h"
 #include "../include/asio_abi.h"
@@ -42,6 +43,7 @@ using namespace Gdiplus;
 
 #define ID_TRAY_SHOW      1001
 #define ID_TRAY_TOGGLE    1002
+#define ID_TRAY_MUTE      1007
 #define ID_TRAY_DANTE     1003
 #define ID_TRAY_WEB       1004
 #define ID_TRAY_AUTORUN   1005
@@ -70,12 +72,16 @@ enum CanvasWidgetId {
     CBTN_RESET_STATS,
     CBTN_AUTO_TOUR,
     CBTN_STOP_TONE,
+    CBTN_VOL_MUTE,
+    CBTN_VOL_DIM,
+    CSLIDER_MASTER_VOL,
     /* Toggles */
     CTOG_AUTORUN,
     CTOG_AUTOENGINE,
     CTOG_PINCORE,
     CTOG_DITHER,
     CTOG_SILENCE_GATE,
+    CTOG_MEDIA_KEYS,
     /* Universal Channel Layout Quick Presets */
     CPRESET_2,
     CPRESET_6,
@@ -94,7 +100,8 @@ enum CanvasWidgetId {
     CDROP_TIMING,
     CDROP_ASIOFMT,
     CDROP_TONE_TYPE,
-    CDROP_TONE_DB
+    CDROP_TONE_DB,
+    CDROP_VOL_MAX
 };
 
 struct HitZone {
@@ -109,7 +116,7 @@ struct EditPill {
 
 /* Logical base dimensions at 96 DPI */
 static const int BASE_W = 940;
-static const int BASE_H = 748;
+static const int BASE_H = 816;
 
 static HWND            g_hwnd = NULL;
 static HINSTANCE       g_hInst = NULL;
@@ -128,6 +135,7 @@ static HFONT           g_fontEdit = NULL;
 static HBRUSH          g_brEditBg = NULL;
 
 static Aes67Engine    *g_engine = NULL;
+static Aes67ApiServer *g_api_srv = NULL;
 static Aes67Config     g_cfg;
 static Aes67NicInfo    g_nics[AES67_MAX_NICS];
 static int             g_nic_count = 0;
@@ -139,6 +147,16 @@ static int             g_sel_timing  = 1;
 static int             g_sel_asiofmt = 0;
 static int             g_sel_tone_type = 0;
 static int             g_sel_tone_db   = 1;
+static int             g_sel_vol_max   = 0;
+
+/* Preamp slider & remote media-key state */
+static bool            g_draggingVol = false;
+static RectF           g_volTrackRc;
+static RectF           g_preampCardRc;
+static uint32_t        g_lastPreampSeq = 0;
+static bool            g_volSavePending = false;
+static uint64_t        g_volLastChangeMs = 0;
+static HHOOK           g_mediaKeyHook = NULL;
 
 static bool            g_asio_registered = false;
 static bool            g_autorun_on = false;
@@ -374,6 +392,78 @@ static const wchar_t *const kTimingItems[]  = {L"均衡模式 (低CPU · P99<15u
 static const wchar_t *const kAsioFmtItems[] = {L"Float32 (视界MPV / Dirac 无损)", L"Int32 LSB", L"Int24 LSB"};
 static const wchar_t *const kToneTypeItems[]= {L"440 Hz 柔和正弦波", L"1000 Hz 基准正弦波", L"粉红噪声 (Pink Noise)"};
 static const wchar_t *const kToneDbItems[]  = {L"-48 dBFS (极轻微音)", L"-42 dBFS (轻柔推荐)", L"-36 dBFS (安全测试)", L"-24 dBFS (标准校准)"};
+static const wchar_t *const kVolMaxItems[]  = {L"0 dB (无限制)", L"-6 dB (安全)", L"-12 dB (后级推荐)", L"-18 dB (夜间锁)", L"-24 dB (轻音锁)"};
+static const float          kVolMaxValues[] = {0.0f, -6.0f, -12.0f, -18.0f, -24.0f};
+
+static int match_vol_max_index(float max_db) {
+    int best = 0;
+    float best_d = 999.0f;
+    for (int i = 0; i < 5; i++) {
+        float d = fabsf(max_db - kVolMaxValues[i]);
+        if (d < best_d) { best_d = d; best = i; }
+    }
+    return best;
+}
+
+static void apply_gui_preamp_change(float new_vol_db, float new_max_db, int new_mute, int new_dim, bool immediate_save) {
+    if (new_max_db > 0.0f) new_max_db = 0.0f;
+    if (new_max_db < -36.0f) new_max_db = -36.0f;
+    if (new_vol_db < -80.0f) new_vol_db = -80.0f;
+    if (new_vol_db > new_max_db) new_vol_db = new_max_db;
+
+    g_cfg.master_vol_db = new_vol_db;
+    g_cfg.max_vol_db = new_max_db;
+    g_cfg.master_mute = new_mute ? 1 : 0;
+    g_sel_vol_max = match_vol_max_index(new_max_db);
+
+    aes67_engine_set_preamp(g_engine, new_vol_db, new_max_db, new_mute, new_dim);
+    Aes67Shm *shm = aes67_engine_shm(g_engine);
+    if (shm) g_lastPreampSeq = shm->preamp_DirtySeq;
+
+    if (immediate_save) {
+        aes67_config_save(&g_cfg);
+        g_volSavePending = false;
+    } else {
+        g_volSavePending = true;
+        g_volLastChangeMs = GetTickCount64();
+    }
+    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static LRESULT CALLBACK low_level_media_key_proc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_cfg.media_keys_enabled && g_engine) {
+        const KBDLLHOOKSTRUCT *kb = (const KBDLLHOOKSTRUCT *)lParam;
+        if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+            Aes67Shm *shm = aes67_engine_shm(g_engine);
+            int cur_dim = shm ? shm->master_dim : 0;
+            if (kb->vkCode == VK_VOLUME_UP) {
+                float next_db = (g_cfg.master_vol_db <= -78.0f) ? -60.0f : (g_cfg.master_vol_db + 1.5f);
+                apply_gui_preamp_change(next_db, g_cfg.max_vol_db, 0, cur_dim, false);
+                return 1;
+            } else if (kb->vkCode == VK_VOLUME_DOWN) {
+                float next_db = g_cfg.master_vol_db - 1.5f;
+                apply_gui_preamp_change(next_db, g_cfg.max_vol_db, g_cfg.master_mute, cur_dim, false);
+                return 1;
+            } else if (kb->vkCode == VK_VOLUME_MUTE) {
+                apply_gui_preamp_change(g_cfg.master_vol_db, g_cfg.max_vol_db, !g_cfg.master_mute, cur_dim, true);
+                return 1;
+            }
+        } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+            if (kb->vkCode == VK_VOLUME_UP || kb->vkCode == VK_VOLUME_DOWN || kb->vkCode == VK_VOLUME_MUTE)
+                return 1;
+        }
+    }
+    return CallNextHookEx(g_mediaKeyHook, nCode, wParam, lParam);
+}
+
+static void update_media_key_hook(void) {
+    if (g_cfg.media_keys_enabled && !g_mediaKeyHook) {
+        g_mediaKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_media_key_proc, g_hInst, 0);
+    } else if (!g_cfg.media_keys_enabled && g_mediaKeyHook) {
+        UnhookWindowsHookEx(g_mediaKeyHook);
+        g_mediaKeyHook = NULL;
+    }
+}
 
 static void refresh_nics(void) {
     g_nic_count = aes67_enum_nics(g_nics, AES67_MAX_NICS);
@@ -445,6 +535,7 @@ static void sync_controls_from_cfg(void) {
 
     g_sel_timing  = (g_cfg.timing_mode >= 0 && g_cfg.timing_mode <= 2) ? g_cfg.timing_mode : 1;
     g_sel_asiofmt = (g_cfg.asio_sample_fmt >= 0 && g_cfg.asio_sample_fmt <= 2) ? g_cfg.asio_sample_fmt : 0;
+    g_sel_vol_max = match_vol_max_index(g_cfg.max_vol_db);
 }
 
 static void read_cfg_from_controls(void) {
@@ -570,6 +661,10 @@ static void open_dropdown_overlay(int dropId, RectF anchorRc) {
         for (int i = 0; i < 4; i++) g_openDropItems.push_back(kToneDbItems[i]);
         g_openDropCurSel = g_sel_tone_db;
         break;
+    case CDROP_VOL_MAX:
+        for (int i = 0; i < 5; i++) g_openDropItems.push_back(kVolMaxItems[i]);
+        g_openDropCurSel = g_sel_vol_max;
+        break;
     default:
         return;
     }
@@ -626,6 +721,14 @@ static void commit_dropdown_selection(int idx) {
         if (aes67_engine_shm(g_engine) && aes67_engine_shm(g_engine)->test_tone_channel >= 0) {
             aes67_engine_set_test_tone(g_engine, aes67_engine_shm(g_engine)->test_tone_channel,
                                        g_sel_tone_type, get_selected_tone_db());
+        }
+        break;
+    case CDROP_VOL_MAX:
+        if (idx >= 0 && idx < 5) {
+            g_sel_vol_max = idx;
+            Aes67Shm *shm = aes67_engine_shm(g_engine);
+            apply_gui_preamp_change(g_cfg.master_vol_db, kVolMaxValues[idx],
+                                    g_cfg.master_mute, shm ? shm->master_dim : 0, true);
         }
         break;
     default:
@@ -1089,9 +1192,148 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         }
 
         /* =========================================================
-         * 4. PRO STUDIO LED PEAK-HOLD METER BRIDGE (y = 496 .. 692)
+         * 3.5. 32-BIT FLOAT STUDIO DIGITAL PREAMP & LOCAL API CARD (y = 496 .. 558)
          * ========================================================= */
-        RectF rcM(SF(16), SF(496), (REAL)clientW - SF(32), SF(196));
+        RectF rcPre(SF(16), SF(496), (REAL)clientW - SF(32), SF(62));
+        g_preampCardRc = rcPre;
+        fill_round_rect(g, rcPre, SF(11), brCard);
+        draw_round_rect(g, rcPre, SF(11), penCard);
+
+        g.DrawString(L"32-bit 无损数字前级总音量  ·  纯后级防炸箱保护", -1, &fSec,
+                     PointF(rcPre.X + SF(14), rcPre.Y + SF(7)), &brAccentCyan);
+
+        {
+            int apiPort = aes67_api_get_port(g_api_srv);
+            wchar_t apiTxt[128];
+            if (apiPort > 0) {
+                _snwprintf(apiTxt, 128, L"✓ 视界 MPV 本地联动 API 在线 (http://127.0.0.1:%d/api/v1)", apiPort);
+            } else {
+                wcscpy(apiTxt, L"○ 本地联动 API 未启用");
+            }
+            StringFormat apiRsf;
+            apiRsf.SetAlignment(StringAlignmentFar);
+            apiRsf.SetLineAlignment(StringAlignmentCenter);
+            g.DrawString(apiTxt, -1, &fSmall,
+                         RectF(rcPre.X + SF(410), rcPre.Y + SF(6), rcPre.Width - SF(424), SF(18)),
+                         &apiRsf, (apiPort > 0) ? &brAccentGreen : &brTextMuted);
+        }
+
+        /* Interactive Studio Fader Track (x = 30..352, w = 322) */
+        {
+            float curVolDb = shm ? shm->master_vol_db : g_cfg.master_vol_db;
+            float maxVolDb = shm ? shm->max_vol_db    : g_cfg.max_vol_db;
+            bool  isMuted  = (shm ? shm->master_mute  : g_cfg.master_mute) != 0;
+            bool  isDimmed = (shm ? shm->master_dim   : 0) != 0;
+            if (curVolDb > maxVolDb) curVolDb = maxVolDb;
+
+            float volNorm = aes67_vol_db_to_pct(curVolDb) * 0.01f;
+            float maxNorm = aes67_vol_db_to_pct(maxVolDb) * 0.01f;
+            if (volNorm < 0.0f) volNorm = 0.0f;
+            if (volNorm > maxNorm) volNorm = maxNorm;
+
+            REAL trX = SF(30), trY = SF(534), trW = SF(312), trH = SF(8);
+            g_volTrackRc = RectF(trX, SF(523), trW, SF(28));
+
+            SolidBrush brTrBg(Color(255, 11, 16, 26));
+            Pen penTr(Color(255, 36, 50, 74), 1.0f);
+            fill_round_rect(g, RectF(trX, trY, trW, trH), SF(4), brTrBg);
+
+            /* Shade locked safety-ceiling zone on right end of fader when maxVolDb < 0 dB */
+            if (maxNorm < 0.995f) {
+                REAL lockX = trX + trW * maxNorm;
+                SolidBrush brLockZone(Color(75, 190, 24, 60));
+                fill_round_rect(g, RectF(lockX, trY, (trX + trW) - lockX, trH), SF(3), brLockZone);
+            }
+
+            /* Active gradient fill */
+            REAL fillW = trW * volNorm;
+            if (fillW > SF(3.0f)) {
+                Color cL = isMuted ? Color(255, 100, 116, 139)
+                         : (isDimmed ? Color(255, 217, 119, 6) : Color(255, 14, 165, 233));
+                Color cR = isMuted ? Color(255, 148, 163, 184)
+                         : (isDimmed ? Color(255, 245, 158, 11) : Color(255, 16, 185, 129));
+                LinearGradientBrush fGrad(PointF(trX, trY), PointF(trX + fillW, trY), cL, cR);
+                fill_round_rect(g, RectF(trX, trY, fillW, trH), SF(4), fGrad);
+            }
+            draw_round_rect(g, RectF(trX, trY, trW, trH), SF(4), penTr);
+
+            /* Safety ceiling lock marker line */
+            if (maxNorm < 0.995f) {
+                REAL lx = trX + trW * maxNorm;
+                Pen lockPen(Color(255, 244, 63, 94), SF(2.0f));
+                g.DrawLine(&lockPen, lx, trY - SF(4), lx, trY + trH + SF(4));
+            }
+
+            /* Sleek fader thumb */
+            REAL kx = trX + fillW;
+            REAL ky = trY + trH * 0.5f;
+            bool slHov = g_draggingVol || (g_openDropId == CWID_NONE && g_hoverId == CSLIDER_MASTER_VOL);
+            SolidBrush brThumbGlow(slHov ? Color(80, 56, 189, 248) : Color(40, 56, 189, 248));
+            g.FillEllipse(&brThumbGlow, kx - SF(10), ky - SF(10), SF(20), SF(20));
+            SolidBrush brThumb(isMuted ? Color(255, 203, 213, 225) : Color(255, 248, 250, 252));
+            Pen penThumb(isMuted ? Color(255, 244, 63, 94) : Color(255, 56, 189, 248), SF(1.8f));
+            g.FillEllipse(&brThumb, kx - SF(6.5f), ky - SF(6.5f), SF(13), SF(13));
+            g.DrawEllipse(&penThumb, kx - SF(6.5f), ky - SF(6.5f), SF(13), SF(13));
+            g_hits.push_back({CSLIDER_MASTER_VOL, g_volTrackRc});
+
+            /* Live dB + % Readout Badge (x = 362..482, w = 120) */
+            RectF rdRc(SF(362), SF(524), SF(120), SF(27));
+            Color rdBg  = isMuted  ? Color(55, 190, 24, 60)
+                        : (isDimmed ? Color(45, 217, 119, 6) : Color(255, 13, 20, 33));
+            Color rdBrd = isMuted  ? Color(255, 244, 63, 94)
+                        : (isDimmed ? Color(255, 245, 158, 11) : Color(255, 38, 54, 80));
+            Color rdFg  = isMuted  ? Color(255, 253, 164, 175)
+                        : (isDimmed ? Color(255, 253, 224, 71) : Color(255, 52, 211, 153));
+            SolidBrush brRdBg(rdBg), brRdFg(rdFg);
+            Pen penRd(rdBrd, 1.0f);
+            fill_round_rect(g, rdRc, SF(6.5f), brRdBg);
+            draw_round_rect(g, rdRc, SF(6.5f), penRd);
+
+            wchar_t rdTxt[48];
+            if (isMuted || curVolDb <= -79.9f) {
+                wcscpy(rdTxt, L"已静音 MUTE");
+            } else if (isDimmed) {
+                _snwprintf(rdTxt, 48, L"%.1fdB [闪避]", curVolDb - 20.0f);
+            } else {
+                _snwprintf(rdTxt, 48, L"%.1f dB (%d%%)", curVolDb, (int)roundf(volNorm * 100.0f));
+            }
+            StringFormat csfRd;
+            csfRd.SetAlignment(StringAlignmentCenter);
+            csfRd.SetLineAlignment(StringAlignmentCenter);
+            g.DrawString(rdTxt, -1, &fMono, rdRc, &csfRd, &brRdFg);
+
+            /* Mute & Dim -20dB pills */
+            draw_pill_btn(g, fUI, CBTN_VOL_MUTE,
+                          RectF(SF(490), SF(524), SF(56), SF(27)),
+                          isMuted ? L"取消静" : L"静音",
+                          isMuted ? Color(255, 190, 24, 60) : Color(255, 24, 34, 52),
+                          isMuted ? Color(255, 225, 29, 72) : Color(255, 36, 51, 76),
+                          isMuted ? Color(255, 244, 63, 94) : Color(255, 48, 66, 94),
+                          Color(255, 248, 250, 252), 6.5f);
+
+            draw_pill_btn(g, fUI, CBTN_VOL_DIM,
+                          RectF(SF(552), SF(524), SF(84), SF(27)),
+                          L"闪避 -20dB",
+                          isDimmed ? Color(255, 180, 83, 9)  : Color(255, 24, 34, 52),
+                          isDimmed ? Color(255, 217, 119, 6) : Color(255, 36, 51, 76),
+                          isDimmed ? Color(255, 251, 191, 36): Color(255, 48, 66, 94),
+                          Color(255, 241, 245, 249), 6.5f);
+
+            /* Pure Power-Amp Safety Ceiling Lock */
+            g.DrawString(L"上限锁", -1, &fSmall, PointF(SF(645), SF(530)), &brTextMuted);
+            draw_selector_pill(g, fSmall, CDROP_VOL_MAX,
+                               RectF(SF(688), SF(524), SF(116), SF(27)),
+                               kVolMaxItems[g_sel_vol_max]);
+
+            /* Sofa Remote / Multimedia Volume Keys Hook Toggle */
+            draw_toggle_switch(g, fSmall, CTOG_MEDIA_KEYS, SF(814), SF(528),
+                               g_cfg.media_keys_enabled != 0, L"遥控音量", SF(100));
+        }
+
+        /* =========================================================
+         * 4. PRO STUDIO LED PEAK-HOLD METER BRIDGE (y = 568 .. 760)
+         * ========================================================= */
+        RectF rcM(SF(16), SF(568), (REAL)clientW - SF(32), SF(194));
         fill_round_rect(g, rcM, SF(12), brCard);
         draw_round_rect(g, rcM, SF(12), penCard);
 
@@ -1275,18 +1517,18 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         }
 
         /* =========================================================
-         * 5. BOTTOM SPEAKER TEST & AUTO-TOUR BAR (y = 703 .. 735)
+         * 5. BOTTOM SPEAKER TEST & AUTO-TOUR BAR (y = 771 .. 803)
          * ========================================================= */
-        g.DrawString(L"测试信号:", -1, &fUI, PointF(SF(20), SF(708)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_TONE_TYPE, RectF(SF(84), SF(703), SF(166), SF(28)),
+        g.DrawString(L"测试信号:", -1, &fUI, PointF(SF(20), SF(776)), &brTextMuted);
+        draw_selector_pill(g, fUI, CDROP_TONE_TYPE, RectF(SF(84), SF(771), SF(166), SF(28)),
                            kToneTypeItems[g_sel_tone_type]);
 
-        g.DrawString(L"安全音量:", -1, &fUI, PointF(SF(262), SF(708)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_TONE_DB, RectF(SF(326), SF(703), SF(158), SF(28)),
+        g.DrawString(L"安全音量:", -1, &fUI, PointF(SF(262), SF(776)), &brTextMuted);
+        draw_selector_pill(g, fUI, CDROP_TONE_DB, RectF(SF(326), SF(771), SF(158), SF(28)),
                            kToneDbItems[g_sel_tone_db]);
 
         draw_pill_btn(g, fUI, CBTN_AUTO_TOUR,
-                      RectF(SF(496), SF(703), SF(110), SF(28)),
+                      RectF(SF(496), SF(771), SF(110), SF(28)),
                       g_tour_active ? L"■ 停止巡检" : L"▶ 全通道巡检",
                       g_tour_active ? Color(255, 180, 83, 9)  : Color(255, 14, 116, 144),
                       g_tour_active ? Color(255, 217, 119, 6) : Color(255, 8, 145, 178),
@@ -1294,7 +1536,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                       Color(255, 255, 255, 255), 7.0f);
 
         draw_pill_btn(g, fUI, CBTN_STOP_TONE,
-                      RectF(SF(614), SF(703), SF(98), SF(28)),
+                      RectF(SF(614), SF(771), SF(98), SF(28)),
                       L"静音 / 停止",
                       (activeToneCh >= 0 && !g_tour_active) ? Color(255, 190, 24, 60) : Color(255, 24, 34, 52),
                       (activeToneCh >= 0 && !g_tour_active) ? Color(255, 225, 29, 72) : Color(255, 36, 51, 76),
@@ -1303,7 +1545,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         StringFormat rsf;
         rsf.SetAlignment(StringAlignmentFar);
         rsf.SetLineAlignment(StringAlignmentCenter);
-        RectF tipRc(SF(718), SF(703), (REAL)clientW - SF(734), SF(28));
+        RectF tipRc(SF(718), SF(771), (REAL)clientW - SF(734), SF(28));
         g.DrawString(L"关闭窗口将自动驻留托盘持续保活", -1, &fSmall, tipRc, &rsf, &brTextMuted);
 
         /* =========================================================
@@ -1404,6 +1646,7 @@ static void show_tray_menu(HWND hwnd) {
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHOW, L"打开 Studio 主面板");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_TOGGLE,
                 aes67_engine_is_running(g_engine) ? L"停止 AES67 引擎" : L"启动 AES67 引擎");
+    AppendMenuW(hMenu, MF_STRING | (g_cfg.master_mute ? MF_CHECKED : 0), ID_TRAY_MUTE, L"总输出静音 (Mute)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_DANTE, L"打开内置解码器路由矩阵 (免 DC)");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_WEB,   L"打开解码器 Web 后台");
@@ -1435,7 +1678,7 @@ static void apply_and_restart_engine(HWND hwnd) {
 }
 
 static void handle_canvas_click(HWND hwnd, int id, RectF zoneRc) {
-    if (id >= CDROP_NIC && id <= CDROP_TONE_DB) {
+    if (id >= CDROP_NIC && id <= CDROP_VOL_MAX) {
         open_dropdown_overlay(id, zoneRc);
         return;
     }
@@ -1486,6 +1729,24 @@ static void handle_canvas_click(HWND hwnd, int id, RectF zoneRc) {
     case CBTN_STOP_TONE:
         g_tour_active = false;
         aes67_engine_set_test_tone(g_engine, -1, g_sel_tone_type, get_selected_tone_db());
+        break;
+    case CBTN_VOL_MUTE: {
+        Aes67Shm *shm = aes67_engine_shm(g_engine);
+        apply_gui_preamp_change(g_cfg.master_vol_db, g_cfg.max_vol_db,
+                                !g_cfg.master_mute, shm ? shm->master_dim : 0, true);
+        break;
+    }
+    case CBTN_VOL_DIM: {
+        Aes67Shm *shm = aes67_engine_shm(g_engine);
+        int nextDim = (shm && shm->master_dim) ? 0 : 1;
+        apply_gui_preamp_change(g_cfg.master_vol_db, g_cfg.max_vol_db,
+                                g_cfg.master_mute, nextDim, false);
+        break;
+    }
+    case CTOG_MEDIA_KEYS:
+        g_cfg.media_keys_enabled = !g_cfg.media_keys_enabled;
+        update_media_key_hook();
+        aes67_config_save(&g_cfg);
         break;
     case CTOG_AUTORUN:
         set_autorun_enabled(!g_autorun_on);
@@ -1557,6 +1818,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         create_controls(hwnd);
         sync_controls_from_cfg();
+        aes67_engine_set_preamp(g_engine, g_cfg.master_vol_db, g_cfg.max_vol_db, g_cfg.master_mute, 0);
+        if (g_cfg.api_enabled) {
+            g_api_srv = aes67_api_start(g_engine, g_cfg.api_port);
+        }
+        update_media_key_hook();
         add_tray_icon(hwnd);
         route_ui_init(g_hInst, g_dpi, hwnd, g_engine, &g_cfg, g_iconLocked);
         if (g_cfg.auto_start_engine) {
@@ -1600,6 +1866,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             update_tray_state();
             route_ui_trigger_bg_sync(false);
+            /* Sync live preamp volume/mute changes arriving from VisionMPV local HTTP API */
+            {
+                Aes67Shm *shm = aes67_engine_shm(g_engine);
+                if (shm && shm->preamp_DirtySeq != g_lastPreampSeq) {
+                    g_lastPreampSeq = shm->preamp_DirtySeq;
+                    g_cfg.master_vol_db = shm->master_vol_db;
+                    g_cfg.max_vol_db    = shm->max_vol_db;
+                    g_cfg.master_mute   = shm->master_mute;
+                    g_sel_vol_max       = match_vol_max_index(g_cfg.max_vol_db);
+                    g_volSavePending    = true;
+                    g_volLastChangeMs   = GetTickCount64();
+                }
+                if (g_volSavePending && !g_draggingVol && (GetTickCount64() - g_volLastChangeMs) >= 1200) {
+                    aes67_config_save(&g_cfg);
+                    g_volSavePending = false;
+                }
+            }
             /* Auto-refresh cached NIC link speed/up state when decoder powers ON/OFF */
             {
                 static uint64_t s_lastNicCheckMs = 0;
@@ -1636,6 +1919,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_MOUSEMOVE: {
         REAL mx = (REAL)GET_X_LPARAM(lParam);
         REAL my = (REAL)GET_Y_LPARAM(lParam);
+
+        if (g_draggingVol && g_volTrackRc.Width > 10.0f) {
+            float t = (float)((mx - g_volTrackRc.X) / g_volTrackRc.Width);
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float db = aes67_vol_pct_to_db(t * 100.0f);
+            Aes67Shm *shm = aes67_engine_shm(g_engine);
+            apply_gui_preamp_change(db, g_cfg.max_vol_db, 0, shm ? shm->master_dim : 0, false);
+            return 0;
+        }
 
         if (g_openDropId != CWID_NONE) {
             int hovIdx = -1;
@@ -1715,6 +2008,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         for (size_t i = 0; i < g_hits.size(); i++) {
             if (g_hits[i].rc.Contains(mx, my)) {
+                if (g_hits[i].id == CSLIDER_MASTER_VOL && g_volTrackRc.Width > 10.0f) {
+                    close_dropdown_overlay();
+                    g_draggingVol = true;
+                    SetCapture(hwnd);
+                    float t = (float)((mx - g_volTrackRc.X) / g_volTrackRc.Width);
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    float db = aes67_vol_pct_to_db(t * 100.0f);
+                    Aes67Shm *shm = aes67_engine_shm(g_engine);
+                    apply_gui_preamp_change(db, g_cfg.max_vol_db, 0, shm ? shm->master_dim : 0, false);
+                    return 0;
+                }
                 handle_canvas_click(hwnd, g_hits[i].id, g_hits[i].rc);
                 return 0;
             }
@@ -1740,6 +2045,33 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         return 0;
     }
 
+    case WM_LBUTTONUP:
+        if (g_draggingVol) {
+            g_draggingVol = false;
+            ReleaseCapture();
+            aes67_config_save(&g_cfg);
+            g_volSavePending = false;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        break;
+
+    case WM_MOUSEWHEEL: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        ScreenToClient(hwnd, &pt);
+        if (g_preampCardRc.Contains((REAL)pt.x, (REAL)pt.y)) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float step = (delta > 0) ? 1.5f : -1.5f;
+            float next_db = (g_cfg.master_vol_db <= -78.0f && step > 0) ? -60.0f : (g_cfg.master_vol_db + step);
+            Aes67Shm *shm = aes67_engine_shm(g_engine);
+            apply_gui_preamp_change(next_db, g_cfg.max_vol_db,
+                                    (step > 0) ? 0 : g_cfg.master_mute,
+                                    shm ? shm->master_dim : 0, false);
+            return 0;
+        }
+        break;
+    }
+
     case WM_COMMAND: {
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
@@ -1751,6 +2083,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             SetForegroundWindow(hwnd);
         } else if (id == ID_TRAY_TOGGLE) {
             handle_canvas_click(hwnd, CBTN_START_STOP, RectF());
+        } else if (id == ID_TRAY_MUTE) {
+            handle_canvas_click(hwnd, CBTN_VOL_MUTE, RectF());
         } else if (id == ID_TRAY_DANTE) {
             route_ui_show_window(hwnd);
         } else if (id == ID_TRAY_WEB) {
@@ -1780,6 +2114,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_UI_REFRESH);
+        if (g_mediaKeyHook) {
+            UnhookWindowsHookEx(g_mediaKeyHook);
+            g_mediaKeyHook = NULL;
+        }
+        if (g_api_srv) {
+            aes67_api_stop(g_api_srv);
+            g_api_srv = NULL;
+        }
+        if (g_volSavePending) {
+            aes67_config_save(&g_cfg);
+            g_volSavePending = false;
+        }
         route_ui_shutdown();
         if (g_trayAdded) {
             Shell_NotifyIconW(NIM_DELETE, &g_nid);

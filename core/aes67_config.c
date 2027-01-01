@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,6 +199,31 @@ void aes67_config_defaults(Aes67Config *cfg) {
     cfg->tx_offset_us = 0;
     cfg->auto_start_engine = 1;
     cfg->start_minimized = 0;
+    cfg->master_vol_db = 0.0f;
+    cfg->max_vol_db = 0.0f;
+    cfg->master_mute = 0;
+    cfg->media_keys_enabled = 0;
+    cfg->api_enabled = 1;
+    cfg->api_port = 18670;
+}
+
+float aes67_vol_pct_to_db(float pct) {
+    if (!isfinite(pct) || pct <= 0.1f) return -80.0f;
+    if (pct >= 100.0f) return 0.0f;
+    /* Quadratic amplitude taper: 50% -> -12.04 dB, 25% -> -24.08 dB, 10% -> -40.0 dB, 1% -> -80.0 dB */
+    float db = 40.0f * log10f(pct * 0.01f);
+    if (db < -80.0f) db = -80.0f;
+    if (db > 0.0f) db = 0.0f;
+    return db;
+}
+
+float aes67_vol_db_to_pct(float db) {
+    if (!isfinite(db) || db <= -79.9f) return 0.0f;
+    if (db >= 0.0f) return 100.0f;
+    float pct = 100.0f * powf(10.0f, db / 40.0f);
+    if (pct < 0.0f) pct = 0.0f;
+    if (pct > 100.0f) pct = 100.0f;
+    return pct;
 }
 
 void aes67_config_sanitize(Aes67Config *cfg) {
@@ -237,6 +263,15 @@ void aes67_config_sanitize(Aes67Config *cfg) {
     cfg->pin_tx_core = cfg->pin_tx_core ? 1 : 0;
     if (cfg->tx_offset_us < -500) cfg->tx_offset_us = -500;
     if (cfg->tx_offset_us > 500) cfg->tx_offset_us = 500;
+    if (!isfinite(cfg->master_vol_db) || cfg->master_vol_db < -80.0f) cfg->master_vol_db = -80.0f;
+    if (cfg->master_vol_db > 0.0f) cfg->master_vol_db = 0.0f;
+    if (!isfinite(cfg->max_vol_db) || cfg->max_vol_db < -36.0f) cfg->max_vol_db = -36.0f;
+    if (cfg->max_vol_db > 0.0f) cfg->max_vol_db = 0.0f;
+    if (cfg->master_vol_db > cfg->max_vol_db) cfg->master_vol_db = cfg->max_vol_db;
+    cfg->master_mute = cfg->master_mute ? 1 : 0;
+    cfg->media_keys_enabled = cfg->media_keys_enabled ? 1 : 0;
+    cfg->api_enabled = cfg->api_enabled ? 1 : 0;
+    if (cfg->api_port < 1024 || cfg->api_port > 65535) cfg->api_port = 18670;
 }
 
 static int get_config_path(wchar_t *path, size_t cap) {
@@ -298,6 +333,12 @@ int aes67_config_load(Aes67Config *cfg) {
         else if (strcmp(k, "tx_offset_us") == 0) cfg->tx_offset_us = atoi(v);
         else if (strcmp(k, "auto_start_engine") == 0) cfg->auto_start_engine = atoi(v) ? 1 : 0;
         else if (strcmp(k, "start_minimized") == 0) cfg->start_minimized = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "master_vol_db") == 0) cfg->master_vol_db = (float)atof(v);
+        else if (strcmp(k, "max_vol_db") == 0) cfg->max_vol_db = (float)atof(v);
+        else if (strcmp(k, "master_mute") == 0) cfg->master_mute = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "media_keys_enabled") == 0) cfg->media_keys_enabled = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "api_enabled") == 0) cfg->api_enabled = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "api_port") == 0) cfg->api_port = atoi(v);
     }
     fclose(f);
     aes67_config_sanitize(cfg);
@@ -334,13 +375,21 @@ int aes67_config_save(const Aes67Config *cfg) {
         "pin_tx_core=%d\n"
         "tx_offset_us=%d\n"
         "auto_start_engine=%d\n"
-        "start_minimized=%d\n",
+        "start_minimized=%d\n"
+        "master_vol_db=%.2f\n"
+        "max_vol_db=%.2f\n"
+        "master_mute=%d\n"
+        "media_keys_enabled=%d\n"
+        "api_enabled=%d\n"
+        "api_port=%d\n",
         cfg->nic_ip, cfg->nic_name, cfg->stream_name, cfg->mcast_base,
         cfg->rtp_port, cfg->sample_rate, cfg->num_channels, cfg->channels_per_flow,
         cfg->ptime_us, cfg->buffer_size, cfg->rx_latency_us, cfg->ptp_domain,
         cfg->dscp, cfg->timing_mode, cfg->asio_sample_fmt, cfg->dither_enabled,
         cfg->silence_gate_enabled, cfg->hw_watchdog_enabled,
-        cfg->pin_tx_core, cfg->tx_offset_us, cfg->auto_start_engine, cfg->start_minimized);
+        cfg->pin_tx_core, cfg->tx_offset_us, cfg->auto_start_engine, cfg->start_minimized,
+        cfg->master_vol_db, cfg->max_vol_db, cfg->master_mute,
+        cfg->media_keys_enabled, cfg->api_enabled, cfg->api_port);
     fclose(f);
     return 0;
 }

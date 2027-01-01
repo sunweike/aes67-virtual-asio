@@ -421,6 +421,18 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
     const float gate_open_step   = 1.0f / (float)((sr / 2000) > 4 ? (sr / 2000) : 4); /* 0.5ms instant smooth open */
     const float gate_close_step  = 1.0f / (float)((sr * 15) / 1000);                  /* 15ms smooth close to 0 */
 
+    /* 32-bit float Studio Digital Preamp per-sample smooth gain state (~12ms zipper-free time constant) */
+    float cur_preamp_gain = 0.0f;
+    {
+        float init_v = shm->master_vol_db;
+        float init_m = shm->max_vol_db;
+        if (init_v > init_m) init_v = init_m;
+        if (shm->master_dim) init_v -= 20.0f;
+        if (!shm->master_mute && init_v > -79.9f)
+            cur_preamp_gain = powf(10.0f, init_v / 20.0f);
+    }
+    const float preamp_slew_coeff = 1.0f - expf(-1.0f / ((float)sr * 0.004f)); /* ~12ms 95% settle */
+
     /* Wait up to 350ms for initial PTPv2 lock */
     for (int i = 0; i < 35 && !InterlockedCompareExchange(&e->stop_flag, 0, 0); i++) {
         Aes67PtpSnapshot snap;
@@ -667,8 +679,44 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
         memcpy(last_sample, &pcm[(pkt_frames - 1) * AES67VSC_MAX_CHANNELS],
                (size_t)num_ch * sizeof(float));
 
-        /* 4. Mix optional safe speaker test signal (hard-clamped <= -20 dBFS, 15ms cosine envelope) */
-        int req_tone_ch = shm->test_tone_channel;
+        /* 3.8. 32-bit Float Studio Digital Preamp + Pure Power-Amp Safety Ceiling (before 24-bit TPDF dither!) */
+        {
+            float v_db = shm->master_vol_db;
+            float m_db = shm->max_vol_db;
+            if (!isfinite(m_db) || m_db > 0.0f) m_db = 0.0f;
+            if (m_db < -36.0f) m_db = -36.0f;
+            if (!isfinite(v_db) || v_db < -80.0f) v_db = -80.0f;
+            if (v_db > m_db) v_db = m_db; /* Hard power-amp safety ceiling enforcement! */
+            if (shm->master_dim) v_db -= 20.0f;
+
+            float target_gain = 0.0f;
+            if (!shm->master_mute && v_db > -79.9f) {
+                target_gain = (v_db >= -0.005f) ? 1.0f : powf(10.0f, v_db / 20.0f);
+            }
+
+            if (fabsf(target_gain - cur_preamp_gain) > 1e-6f) {
+                for (int i = 0; i < pkt_frames; i++) {
+                    cur_preamp_gain += (target_gain - cur_preamp_gain) * preamp_slew_coeff;
+                    float g = cur_preamp_gain;
+                    float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    for (int c = 0; c < num_ch; c++) row[c] *= g;
+                }
+            } else {
+                cur_preamp_gain = target_gain;
+                if (cur_preamp_gain <= 1e-7f) {
+                    memset(pcm, 0, (size_t)pkt_frames * AES67VSC_MAX_CHANNELS * sizeof(float));
+                } else if (cur_preamp_gain < 0.9999f) {
+                    float g = cur_preamp_gain;
+                    for (int i = 0; i < pkt_frames; i++) {
+                        float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                        for (int c = 0; c < num_ch; c++) row[c] *= g;
+                    }
+                }
+            }
+        }
+
+        /* 4. Mix optional safe speaker test signal (hard-clamped <= -20 dBFS, 15ms cosine envelope, muted on Master Mute) */
+        int req_tone_ch = shm->master_mute ? -1 : shm->test_tone_channel;
         if (req_tone_ch >= num_ch) req_tone_ch = -1;
         if (req_tone_ch != active_tone_ch && tone_env <= 0.0005f) {
             active_tone_ch = req_tone_ch;
@@ -876,6 +924,10 @@ Aes67Engine *aes67_engine_create(void) {
     e->shm->test_tone_channel = -1;
     e->shm->test_tone_mode = AES67_TONE_SINE_440;
     e->shm->test_tone_gain_db = -42.0f;
+    e->shm->master_vol_db = 0.0f;
+    e->shm->max_vol_db = 0.0f;
+    e->shm->master_mute = 0;
+    e->shm->master_dim = 0;
     e->shm->tx_core_id = -1;
     for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++)
         e->shm->peak_db[c] = -120.0f;
@@ -995,6 +1047,9 @@ int aes67_engine_start(Aes67Engine *e, const Aes67Config *cfg) {
     e->shm->hw_watchdog_enabled = e->cfg.hw_watchdog_enabled;
     e->shm->pin_tx_core = e->cfg.pin_tx_core;
     e->shm->tx_offset_us = e->cfg.tx_offset_us;
+    e->shm->master_vol_db = e->cfg.master_vol_db;
+    e->shm->max_vol_db = e->cfg.max_vol_db;
+    e->shm->master_mute = e->cfg.master_mute;
     e->shm->num_flows = e->num_flows;
     e->shm->packet_payload_bytes = 12 + pkt_frames * e->flows[0].channels * 3;
     e->shm->wire_bitrate_mbps = (total_wire_bytes_per_tick * 8.0 * (1000000.0 / (double)e->cfg.ptime_us)) / 1e6;
@@ -1076,6 +1131,18 @@ void aes67_engine_set_test_tone(Aes67Engine *e, int channel, int mode, float gai
     e->shm->test_tone_mode = mode;
     e->shm->test_tone_gain_db = gain_db;
     e->shm->test_tone_channel = channel;
+}
+
+void aes67_engine_set_preamp(Aes67Engine *e, float vol_db, float max_db, int mute, int dim) {
+    if (!e || !e->shm) return;
+    if (!isfinite(max_db) || max_db > 0.0f) max_db = 0.0f;
+    if (max_db < -36.0f) max_db = -36.0f;
+    if (!isfinite(vol_db) || vol_db < -80.0f) vol_db = -80.0f;
+    if (vol_db > max_db) vol_db = max_db;
+    e->shm->max_vol_db = max_db;
+    e->shm->master_vol_db = vol_db;
+    e->shm->master_mute = mute ? 1 : 0;
+    e->shm->master_dim = dim ? 1 : 0;
 }
 
 void aes67_engine_reset_stats(Aes67Engine *e) {

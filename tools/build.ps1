@@ -24,7 +24,7 @@ Write-Host '[1/5] Compiling Win32 Visual Styles + PerMonitorV2 DPI manifest...'
 if ($LASTEXITCODE -ne 0) { throw 'Failed compiling app.rc' }
 
 Write-Host '[2/5] Compiling core C modules (-O3 -march=x86-64-v2 -fno-math-errno)...'
-foreach ($src in @('aes67_config.c', 'aes67_ptp.c', 'aes67_sap.c', 'aes67_dante_arc.c', 'aes67_engine.c')) {
+foreach ($src in @('aes67_config.c', 'aes67_ptp.c', 'aes67_sap.c', 'aes67_dante_arc.c', 'aes67_engine.c', 'aes67_api.c')) {
     & $gcc @cflags -c (Join-Path $root "core\$src") -o (Join-Path $build "$src.o")
     if ($LASTEXITCODE -ne 0) { throw "Failed compiling $src" }
 }
@@ -34,7 +34,8 @@ $coreObjs = @(
     (Join-Path $build 'aes67_ptp.c.o'),
     (Join-Path $build 'aes67_sap.c.o'),
     (Join-Path $build 'aes67_dante_arc.c.o'),
-    (Join-Path $build 'aes67_engine.c.o')
+    (Join-Path $build 'aes67_engine.c.o'),
+    (Join-Path $build 'aes67_api.c.o')
 )
 
 Write-Host '[3/5] Building AES67VirtualSoundcard.exe (Dark Studio GUI + Built-in Router + Engine)...'
