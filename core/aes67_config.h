@@ -18,6 +18,8 @@ typedef struct Aes67NicInfo {
     uint64_t link_speed_bps;
     int      is_ethernet;
     int      is_link_local;       /* 169.254.x.x */
+    int      is_up;               /* 1=IfOperStatusUp, 0=cable/decoder powered off */
+    int      is_static_ip;        /* 1=Manual static IPv4 */
 } Aes67NicInfo;
 
 typedef struct Aes67Config {
@@ -52,6 +54,7 @@ int  aes67_config_save(const Aes67Config *cfg);
 
 int  aes67_enum_nics(Aes67NicInfo *out, int max_count);
 int  aes67_resolve_nic(const Aes67Config *cfg, Aes67NicInfo *out);
+int  aes67_nic_is_link_up(uint32_t if_index);
 int  aes67_flow_mcast_ip(const char *mcast_base, int flow_index, char *out, int out_sz);
 
 #ifdef __cplusplus

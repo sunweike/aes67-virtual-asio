@@ -37,16 +37,21 @@ static int str_icontains(const char *hay, const char *needle) {
 static int nic_score(const Aes67NicInfo *n) {
     int s = 0;
     if (n->is_ethernet) s += 100;
+    if (n->is_up) s += 35;
     if (n->is_link_local) s += 80;
-    if (str_icontains(n->friendly_name, "dante") || str_icontains(n->friendly_name, "aes67")) s += 200;
+    if (n->is_static_ip) s += 40;
+    if (str_icontains(n->friendly_name, "dante") || str_icontains(n->friendly_name, "aes67")) s += 220;
     if (str_icontains(n->description, "I210") || str_icontains(n->description, "I211") ||
         str_icontains(n->description, "I225") || str_icontains(n->description, "I226") ||
         str_icontains(n->description, "Intel")) s += 40;
     if (str_icontains(n->description, "Virtual") || str_icontains(n->description, "Hyper-V") ||
         str_icontains(n->description, "TAP-") || str_icontains(n->description, "VPN") ||
+        str_icontains(n->description, "Tunnel") || str_icontains(n->description, "Wintun") ||
+        str_icontains(n->description, "Clash") || str_icontains(n->description, "Mihomo") ||
+        str_icontains(n->description, "SingBox") ||
         str_icontains(n->description, "Tailscale") || str_icontains(n->description, "WireGuard") ||
-        str_icontains(n->description, "WSL") || str_icontains(n->description, "Loopback")) s -= 150;
-    if (n->link_speed_bps >= 1000000000ULL) s += 20;
+        str_icontains(n->description, "WSL") || str_icontains(n->description, "Loopback")) s -= 200;
+    if (n->link_speed_bps >= 1000000000ULL && n->link_speed_bps <= 40000000000ULL) s += 20;
     return s;
 }
 
@@ -84,21 +89,32 @@ int aes67_enum_nics(Aes67NicInfo *out, int max_count) {
 
     int count = 0;
     for (IP_ADAPTER_ADDRESSES *p = aa; p && count < max_count; p = p->Next) {
-        if (p->OperStatus != IfOperStatusUp) continue;
         if (p->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        int is_up = (p->OperStatus == IfOperStatusUp) ? 1 : 0;
+        /* Allow link-down physical Ethernet adapters if they hold a static IP or dedicated Dante/AES67 alias
+         * (critical when PC boots before a direct-wired Dante/AES67 hardware decoder is powered ON!) */
+        if (!is_up && p->IfType != IF_TYPE_ETHERNET_CSMACD) continue;
+
+        char fname_tmp[64] = {0};
+        wide_to_utf8(p->FriendlyName, fname_tmp, (int)sizeof(fname_tmp));
+        int is_named_audio = str_icontains(fname_tmp, "dante") || str_icontains(fname_tmp, "aes67");
 
         for (IP_ADAPTER_UNICAST_ADDRESS *u = p->FirstUnicastAddress; u && count < max_count; u = u->Next) {
             if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET)
                 continue;
+            int is_manual = (u->PrefixOrigin == IpPrefixOriginManual) ? 1 : 0;
+            if (!is_up && !is_manual && !is_named_audio)
+                continue;
+
             struct sockaddr_in *sin = (struct sockaddr_in *)u->Address.lpSockaddr;
             char ipbuf[32] = {0};
             if (!inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf)))
                 continue;
-            if (strncmp(ipbuf, "127.", 4) == 0) continue;
+            if (strncmp(ipbuf, "127.", 4) == 0 || strcmp(ipbuf, "0.0.0.0") == 0) continue;
 
             Aes67NicInfo *dst = &out[count];
             memset(dst, 0, sizeof(*dst));
-            wide_to_utf8(p->FriendlyName, dst->friendly_name, (int)sizeof(dst->friendly_name));
+            snprintf(dst->friendly_name, sizeof(dst->friendly_name), "%s", fname_tmp);
             wide_to_utf8(p->Description, dst->description, (int)sizeof(dst->description));
             snprintf(dst->ipv4, sizeof(dst->ipv4), "%s", ipbuf);
             if (p->PhysicalAddressLength >= 6) {
@@ -111,6 +127,8 @@ int aes67_enum_nics(Aes67NicInfo *out, int max_count) {
             dst->link_speed_bps = p->TransmitLinkSpeed;
             dst->is_ethernet = (p->IfType == IF_TYPE_ETHERNET_CSMACD) ? 1 : 0;
             dst->is_link_local = (strncmp(ipbuf, "169.254.", 8) == 0) ? 1 : 0;
+            dst->is_up = is_up;
+            dst->is_static_ip = is_manual;
             count++;
             break;
         }
@@ -145,6 +163,15 @@ int aes67_resolve_nic(const Aes67Config *cfg, Aes67NicInfo *out) {
     }
     *out = list[0];
     return 0;
+}
+
+int aes67_nic_is_link_up(uint32_t if_index) {
+    if (if_index == 0) return 1;
+    MIB_IF_ROW2 row;
+    memset(&row, 0, sizeof(row));
+    row.InterfaceIndex = (NET_IFINDEX)if_index;
+    if (GetIfEntry2(&row) != NO_ERROR) return 0;
+    return (row.OperStatus == IfOperStatusUp) ? 1 : 0;
 }
 
 void aes67_config_defaults(Aes67Config *cfg) {

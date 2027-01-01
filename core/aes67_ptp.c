@@ -567,6 +567,25 @@ void aes67_ptp_destroy(Aes67PtpClock *c) {
     free(c);
 }
 
+void aes67_ptp_rejoin_multicast(Aes67PtpClock *c) {
+    if (!c || !c->local_ip[0]) return;
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    if (inet_pton(AF_INET, PTP_MCAST_ADDR, &mreq.imr_multiaddr) != 1) return;
+    if (inet_pton(AF_INET, c->local_ip, &mreq.imr_interface) != 1) return;
+
+    SOCKET rx_socks[2] = { c->s_ev, c->s_gn };
+    for (int i = 0; i < 2; i++) {
+        if (rx_socks[i] != INVALID_SOCKET) {
+            setsockopt(rx_socks[i], IPPROTO_IP, IP_DROP_MEMBERSHIP, (const char *)&mreq, sizeof(mreq));
+            setsockopt(rx_socks[i], IPPROTO_IP, IP_ADD_MEMBERSHIP,  (const char *)&mreq, sizeof(mreq));
+        }
+    }
+    if (c->s_tx != INVALID_SOCKET) {
+        setsockopt(c->s_tx, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&mreq.imr_interface, sizeof(mreq.imr_interface));
+    }
+}
+
 /* 100% Wait-Free SeqLock reader: zero kernel locks on the real-time TX thread! */
 void aes67_ptp_snapshot(Aes67PtpClock *c, Aes67PtpSnapshot *out) {
     for (;;) {

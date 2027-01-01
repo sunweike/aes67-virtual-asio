@@ -226,6 +226,16 @@ public:
         if (string) snprintf(string, 124, "%s", err_msg_);
     }
 
+    long cushion_blocks() const {
+        if (buffer_size_ <= 0) return 3;
+        /* Guarantee >= 15 ms (720 frames @ 48kHz) ringbuffer cushion to absorb heavy VST3/Dirac FFT blocks */
+        long min_frames = (long)(sample_rate_ * 0.015);
+        long blks = (min_frames + buffer_size_ - 1) / buffer_size_;
+        if (blks < 3) blks = 3;
+        if (blks * buffer_size_ > 3072) blks = 3072 / buffer_size_;
+        return (blks >= 2) ? blks : 2;
+    }
+
     ASIOError STDMETHODCALLTYPE start() override {
         if (!inited_ || !buffers_created_ || !shm_) return ASE_NotPresent;
         if (running_) return ASE_OK;
@@ -234,20 +244,23 @@ public:
             return ASE_HWMalfunction;
         }
 
-        /* Pre-fill 2 blocks ahead of read_frame: first block silence cushion,
-         * second block preserves any samples the ASIO host pre-wrote into buffer B (index 1)
-         * per Steinberg ASIO 2.3 spec, preventing startup truncation or underruns. */
+        /* Pre-fill cushion_blocks (>= 15 ms) ahead of read_frame:
+         * first (N-1) blocks silence cushion, final block preserves any samples
+         * the ASIO host pre-wrote into buffer B (index 1) per Steinberg ASIO 2.3 spec. */
         int64_t rf = InterlockedCompareExchange64(&shm_->read_frame, 0, 0);
         int total_ch = shm_->num_channels;
         if (total_ch < 1 || total_ch > AES67VSC_MAX_CHANNELS)
             total_ch = AES67VSC_MAX_CHANNELS;
 
-        for (long i = 0; i < buffer_size_; i++) {
+        long cblks = cushion_blocks();
+        long silence_frames = (cblks - 1) * buffer_size_;
+        for (long i = 0; i < silence_frames; i++) {
             int idx0 = (int)((rf + i) & AES67VSC_RING_MASK);
             memset(&shm_->ring[idx0 * AES67VSC_MAX_CHANNELS], 0,
                    AES67VSC_MAX_CHANNELS * sizeof(float));
-
-            int idx1 = (int)((rf + buffer_size_ + i) & AES67VSC_RING_MASK);
+        }
+        for (long i = 0; i < buffer_size_; i++) {
+            int idx1 = (int)((rf + silence_frames + i) & AES67VSC_RING_MASK);
             float *dst1 = &shm_->ring[idx1 * AES67VSC_MAX_CHANNELS];
             memset(dst1, 0, AES67VSC_MAX_CHANNELS * sizeof(float));
             for (int c = 0; c < num_active_ch_; c++) {
@@ -257,7 +270,7 @@ public:
             }
         }
         MemoryBarrier();
-        InterlockedExchange64(&shm_->write_frame, rf + buffer_size_ * 2);
+        InterlockedExchange64(&shm_->write_frame, rf + cblks * buffer_size_);
         InterlockedExchange64(&shm_->sample_position, 0);
         shm_->client_buffer_size = buffer_size_;
         shm_->client_channels = num_active_ch_;
@@ -308,7 +321,7 @@ public:
         if (inputLatency) *inputLatency = 0;
         if (outputLatency) {
             long rx_frames = (long)(((int64_t)shm_->rx_latency_us * (int64_t)sample_rate_) / 1000000LL);
-            *outputLatency = buffer_size_ * 2 + rx_frames;
+            *outputLatency = buffer_size_ * cushion_blocks() + rx_frames;
         }
         return ASE_OK;
     }
@@ -436,7 +449,8 @@ public:
 
         use_time_info_ = false;
         if (callbacks_.asioMessage && callbacks_.bufferSwitchTimeInfo) {
-            if (callbacks_.asioMessage(kAsioSupportsTimeInfo, 0, NULL, NULL) == 1)
+            long sel_ok = callbacks_.asioMessage(kAsioSelectorSupported, kAsioSupportsTimeInfo, NULL, NULL);
+            if (sel_ok == 1 && callbacks_.asioMessage(kAsioSupportsTimeInfo, 0, NULL, NULL) == 1)
                 use_time_info_ = true;
         }
 
@@ -530,6 +544,8 @@ private:
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
         const size_t half_bytes = (size_t)buffer_size_ * bytes_per_asio_sample(sample_fmt_);
+        const int64_t target_fill = (int64_t)buffer_size_ * (int64_t)cushion_blocks();
+        int64_t last_seq = shm_ ? InterlockedCompareExchange64(&shm_->tick_seq, 0, 0) : 0;
 
         while (!InterlockedCompareExchange(&stop_flag_, 0, 0)) {
             DWORD wr = WaitForSingleObject(h_tick_, 50);
@@ -540,62 +556,76 @@ private:
             }
             if (!shm_ || !shm_->engine_running) continue;
 
-            shm_->client_heartbeat_ms = (int64_t)GetTickCount64();
-            long idx = cur_buf_idx_;
+            int64_t cur_seq = InterlockedCompareExchange64(&shm_->tick_seq, 0, 0);
+            int64_t pending = cur_seq - last_seq;
+            if (pending < 1) pending = 1;
+            if (pending > 3) pending = 3; /* cap catch-up burst after heavy VST3/Dirac block */
+            last_seq = cur_seq;
 
-            for (int c = 0; c < num_active_ch_; c++) {
-                memset(buf_ptrs_[c][idx], 0, half_bytes);
-            }
-
-            if (use_time_info_ && callbacks_.bufferSwitchTimeInfo) {
-                uint64_t pos = (uint64_t)InterlockedCompareExchange64(&shm_->sample_position, 0, 0);
-                uint64_t ns  = (uint64_t)InterlockedCompareExchange64(&shm_->last_tick_qpc_ns, 0, 0);
-                memset(&asio_time_, 0, sizeof(asio_time_));
-                asio_time_.timeInfo.speed = 1.0;
-                asio_time_.timeInfo.sampleRate = sample_rate_;
-                asio_time_.timeInfo.samplePosition.hi = (unsigned long)(pos >> 32);
-                asio_time_.timeInfo.samplePosition.lo = (unsigned long)(pos & 0xFFFFFFFFu);
-                asio_time_.timeInfo.systemTime.hi = (unsigned long)(ns >> 32);
-                asio_time_.timeInfo.systemTime.lo = (unsigned long)(ns & 0xFFFFFFFFu);
-                asio_time_.timeInfo.flags = kSystemTimeValid | kSamplePositionValid |
-                                            kSampleRateValid | kSpeedValid;
-                callbacks_.bufferSwitchTimeInfo(&asio_time_, idx, ASIOTrue);
-            } else if (callbacks_.bufferSwitch) {
-                callbacks_.bufferSwitch(idx, ASIOTrue);
-            }
-
-            if (InterlockedCompareExchange(&stop_flag_, 0, 0)) break;
-
-            int64_t wf = InterlockedCompareExchange64(&shm_->write_frame, 0, 0);
-            int64_t rf = InterlockedCompareExchange64(&shm_->read_frame, 0, 0);
-            MemoryBarrier();
-            /* Strict SPSC free-space guard: never overwrite unread ringbuffer frames! */
-            if ((wf - rf) + buffer_size_ >= (AES67VSC_RING_FRAMES - 64)) {
-                InterlockedIncrement64(&shm_->stat_overruns);
-                cur_buf_idx_ ^= 1;
-                continue;
-            }
-
-            int total_ch = shm_->num_channels;
-            if (total_ch < 1 || total_ch > AES67VSC_MAX_CHANNELS)
-                total_ch = AES67VSC_MAX_CHANNELS;
-
-            int64_t nan_cnt = 0;
-            for (long i = 0; i < buffer_size_; i++) {
-                int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
-                float *dst = &shm_->ring[ridx * AES67VSC_MAX_CHANNELS];
-                memset(dst, 0, (size_t)total_ch * sizeof(float));
-                for (int c = 0; c < num_active_ch_; c++) {
-                    long ch = chan_map_[c];
-                    if (ch >= 0 && ch < total_ch)
-                        dst[ch] = read_asio_sample_as_f32(buf_ptrs_[c][idx], i, sample_fmt_, &nan_cnt);
+            for (int64_t step = 0; step < pending; step++) {
+                if (InterlockedCompareExchange(&stop_flag_, 0, 0)) break;
+                if (step > 0) {
+                    int64_t cur_wf = InterlockedCompareExchange64(&shm_->write_frame, 0, 0);
+                    int64_t cur_rf = InterlockedCompareExchange64(&shm_->read_frame, 0, 0);
+                    if ((cur_wf - cur_rf) >= target_fill) break;
                 }
+
+                shm_->client_heartbeat_ms = (int64_t)GetTickCount64();
+                long idx = cur_buf_idx_;
+
+                for (int c = 0; c < num_active_ch_; c++) {
+                    memset(buf_ptrs_[c][idx], 0, half_bytes);
+                }
+
+                if (use_time_info_ && callbacks_.bufferSwitchTimeInfo) {
+                    uint64_t pos = (uint64_t)InterlockedCompareExchange64(&shm_->sample_position, 0, 0);
+                    uint64_t ns  = (uint64_t)InterlockedCompareExchange64(&shm_->last_tick_qpc_ns, 0, 0);
+                    memset(&asio_time_, 0, sizeof(asio_time_));
+                    asio_time_.timeInfo.speed = 1.0;
+                    asio_time_.timeInfo.sampleRate = sample_rate_;
+                    asio_time_.timeInfo.samplePosition.hi = (unsigned long)(pos >> 32);
+                    asio_time_.timeInfo.samplePosition.lo = (unsigned long)(pos & 0xFFFFFFFFu);
+                    asio_time_.timeInfo.systemTime.hi = (unsigned long)(ns >> 32);
+                    asio_time_.timeInfo.systemTime.lo = (unsigned long)(ns & 0xFFFFFFFFu);
+                    asio_time_.timeInfo.flags = kSystemTimeValid | kSamplePositionValid |
+                                                kSampleRateValid | kSpeedValid;
+                    callbacks_.bufferSwitchTimeInfo(&asio_time_, idx, ASIOTrue);
+                } else if (callbacks_.bufferSwitch) {
+                    callbacks_.bufferSwitch(idx, ASIOTrue);
+                }
+
+                if (InterlockedCompareExchange(&stop_flag_, 0, 0)) break;
+
+                int64_t wf = InterlockedCompareExchange64(&shm_->write_frame, 0, 0);
+                int64_t rf = InterlockedCompareExchange64(&shm_->read_frame, 0, 0);
+                MemoryBarrier();
+                if ((wf - rf) + buffer_size_ >= (AES67VSC_RING_FRAMES - 64)) {
+                    InterlockedIncrement64(&shm_->stat_overruns);
+                    cur_buf_idx_ ^= 1;
+                    break;
+                }
+
+                int total_ch = shm_->num_channels;
+                if (total_ch < 1 || total_ch > AES67VSC_MAX_CHANNELS)
+                    total_ch = AES67VSC_MAX_CHANNELS;
+
+                int64_t nan_cnt = 0;
+                for (long i = 0; i < buffer_size_; i++) {
+                    int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
+                    float *dst = &shm_->ring[ridx * AES67VSC_MAX_CHANNELS];
+                    memset(dst, 0, (size_t)total_ch * sizeof(float));
+                    for (int c = 0; c < num_active_ch_; c++) {
+                        long ch = chan_map_[c];
+                        if (ch >= 0 && ch < total_ch)
+                            dst[ch] = read_asio_sample_as_f32(buf_ptrs_[c][idx], i, sample_fmt_, &nan_cnt);
+                    }
+                }
+                if (nan_cnt > 0)
+                    InterlockedExchangeAdd64(&shm_->stat_nan_guarded, nan_cnt);
+                MemoryBarrier();
+                InterlockedExchange64(&shm_->write_frame, wf + buffer_size_);
+                cur_buf_idx_ ^= 1;
             }
-            if (nan_cnt > 0)
-                InterlockedExchangeAdd64(&shm_->stat_nan_guarded, nan_cnt);
-            MemoryBarrier();
-            InterlockedExchange64(&shm_->write_frame, wf + buffer_size_);
-            cur_buf_idx_ ^= 1;
         }
 
         if (avrt) AvRevertMmThreadCharacteristics(avrt);
@@ -720,7 +750,7 @@ HRESULT STDAPICALLTYPE DllRegisterServer(void) {
         return SELFREG_E_CLASS;
     if (reg_set_sz(HKEY_LOCAL_MACHINE, inproc_key, NULL, dll_path) != ERROR_SUCCESS)
         return SELFREG_E_CLASS;
-    if (reg_set_sz(HKEY_LOCAL_MACHINE, inproc_key, L"ThreadingModel", L"Apartment") != ERROR_SUCCESS)
+    if (reg_set_sz(HKEY_LOCAL_MACHINE, inproc_key, L"ThreadingModel", L"Both") != ERROR_SUCCESS)
         return SELFREG_E_CLASS;
     if (reg_set_sz(HKEY_LOCAL_MACHINE, asio_key, L"CLSID", AES67_ASIO_CLSID_STR) != ERROR_SUCCESS)
         return SELFREG_E_CLASS;

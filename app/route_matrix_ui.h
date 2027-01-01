@@ -25,9 +25,9 @@ void route_ui_get_active_decoder_ip(char *out, int cap);
 /* Get concise decoder routing summary for main window telemetry card */
 void route_ui_get_summary(wchar_t *out, int cap, int *out_aes67_locked, int *out_rx_total);
 
-/* Headless/CLI helper to auto-bind inherited routing, restore backup, or set hardware latency */
+/* Headless/CLI helper to auto-bind routing (mode: 0=inherit, 1=restore, 2=semantic SMPTE/MPV) or set hw latency */
 int  route_ui_cli_action(Aes67Engine *engine, const Aes67Config *cfg,
-                         bool restore_backup, int set_hw_lat_us,
+                         int route_mode, int set_hw_lat_us,
                          char *report_out, int report_cap);
 
 #endif /* ROUTE_MATRIX_UI_H */

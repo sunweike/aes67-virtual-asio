@@ -1164,6 +1164,140 @@ void aes67_arc_build_inherited_map(const Aes67ArcDevice *dev,
     }
 }
 
+static int is_ascii_alpha(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static int ci_has(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i]) {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
+            if (a != b) break;
+            i++;
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+/* Word-boundary case-insensitive token match for short abbreviations (FL, FR, SL, TBR, etc.) */
+static int ci_token(const char *hay, const char *tok) {
+    if (!hay || !tok || !tok[0]) return 0;
+    size_t tl = strlen(tok);
+    for (const char *p = hay; *p; p++) {
+        if (p > hay && is_ascii_alpha(p[-1])) continue;
+        size_t i = 0;
+        while (i < tl && p[i]) {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)tok[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
+            if (a != b) break;
+            i++;
+        }
+        if (i == tl && !is_ascii_alpha(p[i])) return 1;
+    }
+    return 0;
+}
+
+int aes67_arc_build_semantic_map(const Aes67ArcDevice *dev,
+                                 int max_local_channels,
+                                 int *out_rx_to_local_ch) {
+    if (!dev || !out_rx_to_local_ch) return 0;
+    if (max_local_channels <= 0) max_local_channels = 16;
+
+    int has_wide_or_topmid = 0;
+    for (int i = 0; i < dev->rx_count; i++) {
+        const char *nm = dev->rx[i].rx_name;
+        if (strstr(nm, "宽") || strstr(nm, "中空") || strstr(nm, "中天") ||
+            ci_has(nm, "wide") || ci_token(nm, "tsl") || ci_token(nm, "tsr")) {
+            has_wide_or_topmid = 1;
+            break;
+        }
+    }
+
+    int is_51_bed = (max_local_channels == 6 || max_local_channels == 10);
+    int used[AES67_ARC_MAX_RX + 1] = {0};
+    int matched = 0;
+
+    for (int i = 0; i < dev->rx_count; i++) {
+        const char *nm = dev->rx[i].rx_name;
+        int is_top  = (strstr(nm, "天空") != NULL || strstr(nm, "顶") != NULL || strstr(nm, "空") != NULL ||
+                       ci_has(nm, "top") || ci_has(nm, "height") || ci_has(nm, "ceil") ||
+                       ci_token(nm, "tfl") || ci_token(nm, "tfr") ||
+                       ci_token(nm, "tbl") || ci_token(nm, "tbr") ||
+                       ci_token(nm, "tsl") || ci_token(nm, "tsr") ||
+                       ci_token(nm, "hl")  || ci_token(nm, "hr"));
+        int is_L    = (strstr(nm, "左") != NULL || ci_has(nm, "left")  || ci_token(nm, "l"));
+        int is_R    = (strstr(nm, "右") != NULL || ci_has(nm, "right") || ci_token(nm, "r"));
+        int is_F    = (strstr(nm, "前") != NULL || ci_has(nm, "front"));
+        int is_B    = (strstr(nm, "后") != NULL || ci_has(nm, "back") || ci_has(nm, "rear"));
+        int is_side = (strstr(nm, "侧") != NULL || ci_has(nm, "side"));
+        int is_wide = (strstr(nm, "宽") != NULL || ci_has(nm, "wide"));
+        int is_mid  = (strstr(nm, "中") != NULL || ci_has(nm, "mid"));
+
+        int ch = 0;
+        if (strstr(nm, "炮") || strstr(nm, "超低") || strstr(nm, "低音") ||
+            ci_token(nm, "lfe") || ci_has(nm, "sub")) {
+            ch = (max_local_channels == 3) ? 3 : 4;
+        } else if (!is_top && (strstr(nm, "中置") || ci_token(nm, "c") || ci_has(nm, "center") || ci_token(nm, "fc"))) {
+            ch = 3;
+        } else if (is_top) {
+            int base_t = is_51_bed ? 7 : 9;
+            if ((is_F && is_L) || ci_token(nm, "tfl") || ci_token(nm, "hl")) ch = base_t + 0;
+            else if ((is_F && is_R) || ci_token(nm, "tfr") || ci_token(nm, "hr")) ch = base_t + 1;
+            else if ((is_B && is_L) || ci_token(nm, "tbl")) ch = base_t + 2;
+            else if ((is_B && is_R) || ci_token(nm, "tbr")) ch = base_t + 3;
+            else if (has_wide_or_topmid && ((is_mid && is_L) || ci_token(nm, "tsl"))) ch = 15;
+            else if (has_wide_or_topmid && ((is_mid && is_R) || ci_token(nm, "tsr"))) ch = 16;
+        } else if (is_wide && has_wide_or_topmid) {
+            if (is_L || ci_token(nm, "wl")) ch = 13;
+            else if (is_R || ci_token(nm, "wr")) ch = 14;
+        } else if (is_side || ci_token(nm, "sl") || ci_token(nm, "sr")) {
+            if (is_L || ci_token(nm, "sl")) ch = is_51_bed ? 5 : 7;
+            else if (is_R || ci_token(nm, "sr")) ch = is_51_bed ? 6 : 8;
+        } else if (is_B || ci_token(nm, "bl") || ci_token(nm, "br")) {
+            if (is_L || ci_token(nm, "bl")) ch = 5;
+            else if (is_R || ci_token(nm, "br")) ch = 6;
+        } else if (is_F || ci_token(nm, "fl") || ci_token(nm, "fr") ||
+                   (max_local_channels == 2 && (is_L || is_R))) {
+            if (is_L || ci_token(nm, "fl")) ch = 1;
+            else if (is_R || ci_token(nm, "fr")) ch = 2;
+        } else if (strstr(nm, "环绕") || ci_has(nm, "sur")) {
+            if (is_L) ch = is_51_bed ? 5 : 7;
+            else if (is_R) ch = is_51_bed ? 6 : 8;
+        }
+
+        if (ch >= 1 && ch <= max_local_channels && !used[ch]) {
+            out_rx_to_local_ch[i] = ch;
+            used[ch] = 1;
+            matched++;
+        } else {
+            out_rx_to_local_ch[i] = 0;
+        }
+    }
+
+    /* Fill remaining pure-numeric spare channels (e.g. "13".."16") if free */
+    for (int i = 0; i < dev->rx_count; i++) {
+        if (out_rx_to_local_ch[i] != 0) continue;
+        int n = atoi(dev->rx[i].rx_name);
+        if (n >= 1 && n <= max_local_channels && !used[n]) {
+            out_rx_to_local_ch[i] = n;
+            used[n] = 1;
+        } else if ((int)dev->rx[i].rx_id <= max_local_channels && !used[dev->rx[i].rx_id]) {
+            out_rx_to_local_ch[i] = (int)dev->rx[i].rx_id;
+            used[dev->rx[i].rx_id] = 1;
+        }
+    }
+    return matched;
+}
+
 /* ---- 224.0.0.233:8708 ConMon 1Hz Hardware Heartbeat Telemetry ---- */
 uintptr_t aes67_hb_open_socket(const char *local_ip) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -1199,6 +1333,18 @@ uintptr_t aes67_hb_open_socket(const char *local_ip) {
 void aes67_hb_close_socket(uintptr_t sock) {
     SOCKET s = (SOCKET)sock;
     if (s != INVALID_SOCKET && s != 0) closesocket(s);
+}
+
+void aes67_hb_rejoin_multicast(uintptr_t sock, const char *local_ip) {
+    SOCKET s = (SOCKET)sock;
+    if (s == INVALID_SOCKET || s == 0) return;
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    inet_pton(AF_INET, "224.0.0.233", &mreq.imr_multiaddr);
+    if (!local_ip || !local_ip[0] || inet_pton(AF_INET, local_ip, &mreq.imr_interface) != 1)
+        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+    setsockopt(s, IPPROTO_IP, IP_DROP_MEMBERSHIP, (const char *)&mreq, sizeof(mreq));
+    setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP,  (const char *)&mreq, sizeof(mreq));
 }
 
 int aes67_hb_poll_socket(uintptr_t sock, const char *local_ip,
@@ -1258,7 +1404,11 @@ int aes67_hb_poll_socket(uintptr_t sock, const char *local_ip,
                     uint32_t max_samp = 0;
                     for (int i = 0; i < (int)n_ent && (int)e_off + (i + 1) * 4 <= (int)blen; i++) {
                         uint32_t sv = rd32be(pkt + off + e_off + i * 4);
-                        if (sv > 0 && sv < sr && sv > max_samp) max_samp = sv;
+                        if (sv == 0) continue;
+                        /* Dante/Hex4000 encodes signed 16-bit sample phase error in low 16 bits (e.g. 0x0000FFFC = -4 spl) */
+                        int16_t s16 = (int16_t)(sv & 0xFFFFu);
+                        uint32_t abs_s = (uint32_t)(s16 < 0 ? -(int)s16 : (int)s16);
+                        if (abs_s < (sr / 2) && abs_s > max_samp) max_samp = abs_s;
                     }
                     hb.fpga_max_lat_us = (double)max_samp * 1e6 / (double)sr;
                 }

@@ -41,6 +41,7 @@ enum RouteWidgetId {
     RBTN_EXPORT_SDP,
     RBTN_ENABLE_HW_AES67,
     RBTN_OPEN_DC,
+    RBTN_SEMANTIC_MATCH,
     RBTN_AUTO_INHERIT_APPLY,
     RBTN_FILL_1TO1,
     RBTN_CLEAR_ALL,
@@ -799,32 +800,38 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
         r_fill_round(g, rcBar, RSF(10), brCard);
         r_draw_round(g, rcBar, RSF(10), penCard);
 
-        /* Toolbar Row 1: One-click routing & backup */
-        draw_rbtn(g, fSec, RBTN_AUTO_INHERIT_APPLY,
-                  RectF(RSF(28), RSF(98), RSF(264), RSF(28)),
-                  L"⚡ 一键继承音箱线序并绑定本机 AES67",
+        /* Toolbar Row 1: Smart speaker-name semantic matching, inherited routing & backup */
+        draw_rbtn(g, fSec, RBTN_SEMANTIC_MATCH,
+                  RectF(RSF(26), RSF(98), RSF(186), RSF(28)),
+                  L"★ 按音箱名智能绑定 (MPV)",
                   Color(255, 5, 150, 105), Color(255, 16, 185, 129),
                   Color(255, 52, 211, 153), Color(255, 255, 255, 255), 6.5f);
 
+        draw_rbtn(g, fUI, RBTN_AUTO_INHERIT_APPLY,
+                  RectF(RSF(218), RSF(98), RSF(152), RSF(28)),
+                  L"⚡ 继承原通道号绑定",
+                  Color(255, 14, 116, 144), Color(255, 8, 145, 178),
+                  Color(255, 56, 189, 248), Color(255, 255, 255, 255), 6.5f);
+
         draw_rbtn(g, fUI, RBTN_FILL_1TO1,
-                  RectF(RSF(300), RSF(98), RSF(104), RSF(28)),
-                  L"1:1 顺序填入", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
+                  RectF(RSF(376), RSF(98), RSF(86), RSF(28)),
+                  L"1:1 顺序", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
                   Color(255, 48, 66, 94), Color(255, 226, 232, 240), 6.5f);
 
         draw_rbtn(g, fUI, RBTN_CLEAR_ALL,
-                  RectF(RSF(412), RSF(98), RSF(94), RSF(28)),
+                  RectF(RSF(468), RSF(98), RSF(76), RSF(28)),
                   L"全部置空", Color(255, 24, 34, 52), Color(255, 68, 30, 42),
                   Color(255, 48, 66, 94), Color(255, 203, 213, 225), 6.5f);
 
         draw_rbtn(g, fUI, RBTN_SAVE_BACKUP,
-                  RectF(RSF(518), RSF(98), RSF(104), RSF(28)),
-                  L"备份当前路由", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
+                  RectF(RSF(550), RSF(98), RSF(90), RSF(28)),
+                  L"备份路由", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
                   Color(255, 48, 66, 94), Color(255, 226, 232, 240), 6.5f);
 
         bool hasBak = aes67_arc_has_backup(NULL, NULL, 0) != 0;
         draw_rbtn(g, fUI, RBTN_RESTORE_BACKUP,
-                  RectF(RSF(630), RSF(98), RSF(146), RSF(28)),
-                  hasBak ? L"还原备份 (切回DVS)" : L"暂无本地备份",
+                  RectF(RSF(646), RSF(98), RSF(136), RSF(28)),
+                  hasBak ? L"还原备份(切回DVS)" : L"暂无本地备份",
                   hasBak ? Color(255, 30, 41, 66) : Color(255, 20, 27, 42),
                   Color(255, 45, 62, 98),
                   hasBak ? Color(255, 96, 165, 250) : Color(255, 38, 50, 72),
@@ -834,21 +841,26 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
         int totalPages = (s_uiDev.rx_count > 16) ? ((s_uiDev.rx_count + 15) / 16) : 1;
         if (totalPages > 1) {
             const wchar_t *plbls[] = {L"1-16", L"17-32", L"33-48", L"49-64"};
-            REAL px = RSF(790);
+            REAL px = RSF(792);
             for (int p = 0; p < totalPages && p < 4; p++) {
                 bool act = (s_page == p);
-                draw_rbtn(g, fSmall, RBTN_PAGE_0 + p, RectF(px, RSF(99), RSF(30), RSF(26)),
+                draw_rbtn(g, fSmall, RBTN_PAGE_0 + p, RectF(px, RSF(99), RSF(29), RSF(26)),
                           plbls[p],
                           act ? Color(255, 14, 116, 144) : Color(255, 24, 34, 52),
                           Color(255, 8, 145, 178),
                           act ? Color(255, 56, 189, 248) : Color(255, 42, 58, 86),
                           Color(255, 241, 245, 249), 5.0f);
-                px += RSF(32);
+                px += RSF(31);
             }
         } else {
             wchar_t chCntTxt[32];
             _snwprintf(chCntTxt, 32, L"设备物理输出: %d 路", s_uiDev.online ? s_uiDev.rx_count : 0);
-            g.DrawString(chCntTxt, -1, &fSmall, PointF(RSF(796), RSF(105)), &brTextMuted);
+            StringFormat rChSf;
+            rChSf.SetAlignment(StringAlignmentFar);
+            rChSf.SetLineAlignment(StringAlignmentCenter);
+            g.DrawString(chCntTxt, -1, &fSmall,
+                         RectF(RSF(786), RSF(98), rcBar.X + rcBar.Width - RSF(800), RSF(28)),
+                         &rChSf, &brTextMuted);
         }
 
         /* Toolbar Row 2: Direct Hardware RX Buffer Latency Control (ARC 0x1100 / 0x1101) */
@@ -1243,6 +1255,20 @@ static void handle_route_btn(HWND hwnd, int id, RectF rc) {
     case RBTN_LAT_5MS:  apply_hardware_latency_us(5000);  return;
     case RBTN_LAT_10MS: apply_hardware_latency_us(10000); return;
 
+    case RBTN_SEMANTIC_MATCH:
+        if (!s_uiDev.online) refresh_route_window_sync(true, false);
+        if (s_uiDev.online) {
+            int matched = aes67_arc_build_semantic_map(&s_uiDev, maxCh, s_editMap);
+            s_dirty = true;
+            apply_changes_to_hardware();
+            if (s_statusOk && matched > 0) {
+                wchar_t extra[96];
+                _snwprintf(extra, 96, L" (已按标准 SMPTE/视界MPV 声道序智能识别 %d 只音箱)", matched);
+                s_statusMsg += extra;
+            }
+        }
+        break;
+
     case RBTN_AUTO_INHERIT_APPLY:
         if (!s_uiDev.online) refresh_route_window_sync(true, false);
         if (s_uiDev.online) {
@@ -1533,7 +1559,7 @@ void route_ui_show_window(HWND parent) {
 }
 
 int route_ui_cli_action(Aes67Engine *engine, const Aes67Config *cfg,
-                        bool restore_backup, int set_hw_lat_us,
+                        int route_mode, int set_hw_lat_us,
                         char *report_out, int report_cap) {
     Aes67SapFlow flows[AES67VSC_MAX_FLOWS];
     char local_ip[64] = {0};
@@ -1560,16 +1586,25 @@ int route_ui_cli_action(Aes67Engine *engine, const Aes67Config *cfg,
     }
 
     char err[160] = {0};
+    int semantic_matched = 0;
     if (set_hw_lat_us > 0) {
         if (aes67_arc_set_hardware_latency(local_ip, &dev, (uint32_t)set_hw_lat_us, err, sizeof(err)) != 0) {
             if (report_out && report_cap > 0)
                 snprintf(report_out, (size_t)report_cap, "FAIL set_lat: %s", err);
             return -1;
         }
-    } else if (restore_backup) {
+    } else if (route_mode == 1) {
         if (aes67_arc_restore_backup(local_ip, &dev, flows, nflows, ch_pf, NULL, err, sizeof(err)) != 0) {
             if (report_out && report_cap > 0)
                 snprintf(report_out, (size_t)report_cap, "FAIL restore: %s", err);
+            return -1;
+        }
+    } else if (route_mode == 2) {
+        int map[AES67_ARC_MAX_RX] = {0};
+        semantic_matched = aes67_arc_build_semantic_map(&dev, cfg ? cfg->num_channels : 16, map);
+        if (aes67_arc_apply_local_routing(local_ip, &dev, flows, nflows, ch_pf, map, err, sizeof(err)) != 0) {
+            if (report_out && report_cap > 0)
+                snprintf(report_out, (size_t)report_cap, "FAIL semantic apply: %s", err);
             return -1;
         }
     } else {
@@ -1599,8 +1634,8 @@ int route_ui_cli_action(Aes67Engine *engine, const Aes67Config *cfg,
     }
     if (report_out && report_cap > 0) {
         snprintf(report_out, (size_t)report_cap,
-                 "OK dev=%s ip=%s rx=%d aes67_locked=%d dante_locked=%d hw_lat_us=%u min_lat_us=%u",
-                 after.friendly_name, after.ip, after.rx_count, aes_lock, dan_lock,
+                 "OK dev=%s ip=%s rx=%d aes67_locked=%d dante_locked=%d semantic=%d hw_lat_us=%u min_lat_us=%u",
+                 after.friendly_name, after.ip, after.rx_count, aes_lock, dan_lock, semantic_matched,
                  (unsigned)(after.hw_rx_latency_ns / 1000u),
                  (unsigned)(after.hw_min_latency_ns / 1000u));
     }

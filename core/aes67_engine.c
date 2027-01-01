@@ -183,6 +183,8 @@ static DWORD WINAPI ctrl_thread_proc(LPVOID arg) {
     int64_t  last_sap_qpc = 0;
     int64_t  last_hb_qpc = 0;
     int64_t  last_wd_qpc = 0;
+    int64_t  last_link_qpc = 0;
+    int      was_link_up = e->nic.is_up;
     int      sap_burst = 6;
     uint32_t last_gm_gen = 0;
     int      was_locked = 0;
@@ -212,6 +214,27 @@ static DWORD WINAPI ctrl_thread_proc(LPVOID arg) {
         Aes67PtpSnapshot ptp_snap;
         aes67_ptp_snapshot(e->ptp, &ptp_snap);
         int64_t now_qpc = qpc_now();
+
+        /* Detect physical NIC link-up (e.g. direct-wired decoder powered ON after PC boot)
+         * and immediately refresh IGMP multicast memberships + schedule fast route auto-relock */
+        if (last_link_qpc == 0 || ((double)(now_qpc - last_link_qpc) / (double)qpc_freq) >= 1.0) {
+            last_link_qpc = now_qpc;
+            int link_up = aes67_nic_is_link_up(e->nic.if_index);
+            if (link_up && !was_link_up) {
+                aes67_ptp_rejoin_multicast(e->ptp);
+                aes67_hb_rejoin_multicast(e->s_hb, e->nic.ipv4);
+                struct in_addr ifa;
+                if (inet_pton(AF_INET, e->nic.ipv4, &ifa) == 1) {
+                    if (e->s_tx != INVALID_SOCKET)
+                        setsockopt(e->s_tx, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ifa, sizeof(ifa));
+                    if (e->s_sap != INVALID_SOCKET)
+                        setsockopt(e->s_sap, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ifa, sizeof(ifa));
+                }
+                sap_burst = 8;
+                last_wd_qpc = now_qpc - (int64_t)(qpc_freq * 5);
+            }
+            was_link_up = link_up;
+        }
 
         /* Poll 1Hz decoder FPGA hardware health heartbeat (224.0.0.233:8708) */
         Aes67HwHeartbeat hb;

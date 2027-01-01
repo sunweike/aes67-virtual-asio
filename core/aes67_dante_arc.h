@@ -125,9 +125,16 @@ void aes67_arc_build_inherited_map(const Aes67ArcDevice *dev,
                                    int max_local_channels,
                                    int *out_rx_to_local_ch);
 
+/* Build smart Windows/SMPTE waveext channel map (MPV / Dirac / Dolby Atmos standard order)
+ * by semantically recognizing Chinese & English speaker names stored in decoder RX channels. */
+int  aes67_arc_build_semantic_map(const Aes67ArcDevice *dev,
+                                  int max_local_channels,
+                                  int *out_rx_to_local_ch);
+
 /* Open non-blocking UDP listener on 224.0.0.233:8708 for 1Hz decoder FPGA health heartbeats. */
 uintptr_t aes67_hb_open_socket(const char *local_ip);
 void      aes67_hb_close_socket(uintptr_t sock);
+void      aes67_hb_rejoin_multicast(uintptr_t sock, const char *local_ip);
 int       aes67_hb_poll_socket(uintptr_t sock, const char *local_ip,
                                const char *prefer_ip, Aes67HwHeartbeat *out_hb);
 

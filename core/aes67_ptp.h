@@ -29,6 +29,7 @@ typedef struct Aes67PtpSnapshot {
 
 Aes67PtpClock *aes67_ptp_create(const char *local_ip, const uint8_t local_mac[6], int domain);
 void           aes67_ptp_destroy(Aes67PtpClock *ptp);
+void           aes67_ptp_rejoin_multicast(Aes67PtpClock *ptp);
 
 /* Thread-safe fast snapshot (<10ns) and helper to evaluate PTP ns at any QPC. */
 void           aes67_ptp_snapshot(Aes67PtpClock *ptp, Aes67PtpSnapshot *out);

@@ -1758,8 +1758,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
 
-    if (lpCmdLine && (wcsstr(lpCmdLine, L"--route-bind") || wcsstr(lpCmdLine, L"--route-restore") || wcsstr(lpCmdLine, L"--set-hw-lat"))) {
-        bool do_restore = (wcsstr(lpCmdLine, L"--route-restore") != NULL);
+    if (lpCmdLine && (wcsstr(lpCmdLine, L"--route-bind") || wcsstr(lpCmdLine, L"--route-semantic") ||
+                      wcsstr(lpCmdLine, L"--route-restore") || wcsstr(lpCmdLine, L"--set-hw-lat"))) {
+        int route_mode = 0;
+        if (wcsstr(lpCmdLine, L"--route-restore"))  route_mode = 1;
+        if (wcsstr(lpCmdLine, L"--route-semantic")) route_mode = 2;
         int set_lat = 0;
         const wchar_t *lp = wcsstr(lpCmdLine, L"--set-hw-lat");
         if (lp) set_lat = _wtoi(lp + 12);
@@ -1769,7 +1772,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
         if (g_engine && aes67_engine_start(g_engine, &g_cfg) == 0) {
             Sleep(1200);
             char rep[256] = {0};
-            rc = (route_ui_cli_action(g_engine, &g_cfg, do_restore, set_lat, rep, sizeof(rep)) == 0) ? 0 : 2;
+            rc = (route_ui_cli_action(g_engine, &g_cfg, route_mode, set_lat, rep, sizeof(rep)) == 0) ? 0 : 2;
             FILE *fp = fopen("route_cli_result.txt", "wb");
             if (fp) { fprintf(fp, "%s\n", rep); fclose(fp); }
             aes67_engine_stop(g_engine);
