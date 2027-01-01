@@ -35,7 +35,7 @@ using namespace Gdiplus;
 
 typedef LONG (NTAPI *PFN_RtlDecompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG);
 
-#define APP_VERSION_STR   L"3.8.0"
+#define APP_VERSION_STR   L"3.9.0"
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define NATIVE_ASIO_DLL   L"aes67_asio_arm64.dll"
 #else
@@ -221,6 +221,16 @@ static bool extract_embedded_payload(const wchar_t *destDir, std::wstring &errOu
         _snwprintf(fullPath, MAX_PATH, L"%ls\\%ls", destDir, wRel);
 
         FILE *fp = _wfopen(fullPath, L"wb");
+        if (!fp) {
+            /* Hot-replace locked in-use DLLs (e.g. when mpv/REAPER is currently open) via NTFS rename */
+            wchar_t bakPath[MAX_PATH] = {0};
+            _snwprintf(bakPath, MAX_PATH, L"%ls.old", fullPath);
+            DeleteFileW(bakPath);
+            if (MoveFileExW(fullPath, bakPath, MOVEFILE_REPLACE_EXISTING)) {
+                MoveFileExW(bakPath, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+                fp = _wfopen(fullPath, L"wb");
+            }
+        }
         if (!fp) {
             errOut = std::wstring(L"无法写入文件（请检查是否被占用）: ") + fullPath;
             return false;
@@ -732,7 +742,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     int sy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
 
     g_hwnd = CreateWindowExW(0, wc.lpszClassName,
-                             L"AES67 虚拟声卡 Studio v3.8 安装程序",
+                             L"AES67 虚拟声卡 Studio v3.9 安装程序",
                              style, sx, sy, ww, wh, NULL, NULL, hInst, NULL);
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);

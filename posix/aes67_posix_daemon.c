@@ -40,7 +40,7 @@
 #include "aes67_posix_shm.h"
 #include "studio_webui.h"
 
-#define APP_VER_STR       "3.8.0"
+#define APP_VER_STR       "3.9.0"
 #define DEFAULT_API_PORT  18670
 #define PI_D              3.14159265358979323846
 #define JITTER_BINS       4096

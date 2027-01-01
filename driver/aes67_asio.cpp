@@ -612,14 +612,38 @@ private:
                     total_ch = AES67VSC_MAX_CHANNELS;
 
                 int64_t nan_cnt = 0;
-                for (long i = 0; i < buffer_size_; i++) {
-                    int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
-                    float *dst = &shm_->ring[ridx * AES67VSC_MAX_CHANNELS];
-                    memset(dst, 0, (size_t)total_ch * sizeof(float));
+                bool identity_f32 = (sample_fmt_ == AES67_ASIO_FMT_FLOAT32 && num_active_ch_ <= total_ch);
+                if (identity_f32) {
                     for (int c = 0; c < num_active_ch_; c++) {
-                        long ch = chan_map_[c];
-                        if (ch >= 0 && ch < total_ch)
-                            dst[ch] = read_asio_sample_as_f32(buf_ptrs_[c][idx], i, sample_fmt_, &nan_cnt);
+                        if (chan_map_[c] != c) { identity_f32 = false; break; }
+                    }
+                }
+
+                if (identity_f32) {
+                    const size_t tail_zero_bytes = (size_t)(total_ch - num_active_ch_) * sizeof(float);
+                    for (long i = 0; i < buffer_size_; i++) {
+                        int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
+                        float *dst = &shm_->ring[ridx * AES67VSC_MAX_CHANNELS];
+                        for (int c = 0; c < num_active_ch_; c++) {
+                            float v = ((const float *)buf_ptrs_[c][idx])[i];
+                            if (!isfinite(v)) { nan_cnt++; v = 0.0f; }
+                            else if (v > 32.0f) v = 32.0f;
+                            else if (v < -32.0f) v = -32.0f;
+                            dst[c] = v;
+                        }
+                        if (tail_zero_bytes > 0)
+                            memset(dst + num_active_ch_, 0, tail_zero_bytes);
+                    }
+                } else {
+                    for (long i = 0; i < buffer_size_; i++) {
+                        int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
+                        float *dst = &shm_->ring[ridx * AES67VSC_MAX_CHANNELS];
+                        memset(dst, 0, (size_t)total_ch * sizeof(float));
+                        for (int c = 0; c < num_active_ch_; c++) {
+                            long ch = chan_map_[c];
+                            if (ch >= 0 && ch < total_ch)
+                                dst[ch] = read_asio_sample_as_f32(buf_ptrs_[c][idx], i, sample_fmt_, &nan_cnt);
+                        }
                     }
                 }
                 if (nan_cnt > 0)

@@ -6,7 +6,7 @@
 #  4) Native macOS Installer (.pkg) & Portable Archive (.tar.gz)
 set -euo pipefail
 
-VERSION="${1:-3.8.0}"
+VERSION="${1:-3.9.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build/macos"
 PKGROOT="$BUILD/pkgroot"

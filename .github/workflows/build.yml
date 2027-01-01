@@ -35,15 +35,15 @@ jobs:
 
       - name: Build Windows x64 Setup EXE & Portable ZIP
         run: |
-          & .\tools\build.ps1 -Arch x64 -Version 3.8.0
+          & .\tools\build.ps1 -Arch x64 -Version 3.9.0
 
       - name: Upload Windows x64 Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pkg-windows-x64
           path: |
-            dist/AES67-Virtual-Soundcard-Studio-Setup-v3.8.0-win-x64.exe
-            dist/AES67-Virtual-Soundcard-Studio-Portable-v3.8.0-win-x64.zip
+            dist/AES67-Virtual-Soundcard-Studio-Setup-v3.9.0-win-x64.exe
+            dist/AES67-Virtual-Soundcard-Studio-Portable-v3.9.0-win-x64.zip
 
   windows-arm64:
     name: Windows ARM64 (Snapdragon X / Win11 ARM)
@@ -71,15 +71,15 @@ jobs:
 
       - name: Build Windows ARM64 Setup EXE & Portable ZIP
         run: |
-          & .\tools\build.ps1 -Arch arm64 -Version 3.8.0
+          & .\tools\build.ps1 -Arch arm64 -Version 3.9.0
 
       - name: Upload Windows ARM64 Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pkg-windows-arm64
           path: |
-            dist/AES67-Virtual-Soundcard-Studio-Setup-v3.8.0-win-arm64.exe
-            dist/AES67-Virtual-Soundcard-Studio-Portable-v3.8.0-win-arm64.zip
+            dist/AES67-Virtual-Soundcard-Studio-Setup-v3.9.0-win-arm64.exe
+            dist/AES67-Virtual-Soundcard-Studio-Portable-v3.9.0-win-arm64.zip
 
   macos-universal:
     name: macOS Universal2 (Apple Silicon + Intel .pkg)
@@ -90,15 +90,15 @@ jobs:
       - name: Build & Self-Test macOS Universal2 CoreAudio Driver & .pkg Installer
         run: |
           chmod +x macos/build_macos_pkg.sh
-          ./macos/build_macos_pkg.sh 3.8.0
+          ./macos/build_macos_pkg.sh 3.9.0
 
       - name: Upload macOS Universal2 Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pkg-macos-universal
           path: |
-            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-macos-universal.pkg
-            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-macos-universal.tar.gz
+            dist/AES67-Virtual-Soundcard-Studio-v3.9.0-macos-universal.pkg
+            dist/AES67-Virtual-Soundcard-Studio-v3.9.0-macos-universal.tar.gz
 
   linux-multiarch:
     name: Linux x86_64 & ARM64 (.deb + .tar.gz)
@@ -114,18 +114,18 @@ jobs:
       - name: Build & Self-Test Linux amd64 & arm64 Packages
         run: |
           chmod +x linux/build_linux_packages.sh linux/aes67-pipewire-bridge.sh
-          ./linux/build_linux_packages.sh amd64 3.8.0
-          ./linux/build_linux_packages.sh arm64 3.8.0
+          ./linux/build_linux_packages.sh amd64 3.9.0
+          ./linux/build_linux_packages.sh arm64 3.9.0
 
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pkg-linux-multiarch
           path: |
-            dist/aes67-virtual-soundcard_3.8.0_linux_amd64.deb
-            dist/aes67-virtual-soundcard_3.8.0_linux_arm64.deb
-            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-linux-x86_64.tar.gz
-            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-linux-arm64.tar.gz
+            dist/aes67-virtual-soundcard_3.9.0_linux_amd64.deb
+            dist/aes67-virtual-soundcard_3.9.0_linux_arm64.deb
+            dist/AES67-Virtual-Soundcard-Studio-v3.9.0-linux-x86_64.tar.gz
+            dist/AES67-Virtual-Soundcard-Studio-v3.9.0-linux-arm64.tar.gz
 
   publish-release:
     name: Publish All-Platform GitHub Release
@@ -161,6 +161,16 @@ jobs:
           m = re.search(rf"(##\s+{re.escape(tag)}\b.*?)(?=\n##\s+v|\Z)", cl, re.S)
           sec = m.group(1).strip() if m else cl.split("\n---\n")[0].strip()
           body = f"""{sec}
+
+          ---
+
+          ### 🖼️ 全新双态界面与 12 项全链路音质/电源/时钟体检预览
+
+          | 默认清爽「简洁模式」 (`v3.9.0 · 安装版`) | 一键展开「专业模式」完整工程工作站 |
+          | :---: | :---: |
+          | ![简洁模式](https://raw.githubusercontent.com/sunweike/aes67-virtual-asio/{tag}/docs/studio_simple.png) | ![专业模式](https://raw.githubusercontent.com/sunweike/aes67-virtual-asio/{tag}/docs/studio_pro.png) |
+          | **12 项深度体检 · 电源锁频与系统实时调度** | **12 项深度体检 · 时钟电源波纹(ppm)与音质底噪诊断** |
+          | ![电源与系统调度体检](https://raw.githubusercontent.com/sunweike/aes67-virtual-asio/{tag}/docs/studio_health_power.png) | ![时钟电源波纹与音质诊断](https://raw.githubusercontent.com/sunweike/aes67-virtual-asio/{tag}/docs/studio_health_clock.png) |
 
           ---
 

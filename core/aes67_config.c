@@ -117,6 +117,9 @@ int aes67_enum_nics(Aes67NicInfo *out, int max_count) {
             memset(dst, 0, sizeof(*dst));
             snprintf(dst->friendly_name, sizeof(dst->friendly_name), "%s", fname_tmp);
             wide_to_utf8(p->Description, dst->description, (int)sizeof(dst->description));
+            if (p->AdapterName) {
+                snprintf(dst->adapter_guid, sizeof(dst->adapter_guid), "%s", p->AdapterName);
+            }
             snprintf(dst->ipv4, sizeof(dst->ipv4), "%s", ipbuf);
             if (p->PhysicalAddressLength >= 6) {
                 memcpy(dst->mac, p->PhysicalAddress, 6);

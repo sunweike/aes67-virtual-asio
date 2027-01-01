@@ -694,15 +694,59 @@ static void draw_rbtn(Graphics &g, Font &font, int id, RectF rc, const wchar_t *
     s_hits.push_back({id, rc});
 }
 
-static void render_route_window(HDC dstDC, int clientW, int clientH) {
-    if (clientW <= 0 || clientH <= 0) return;
+static HDC     s_backDC     = NULL;
+static HBITMAP s_backDib    = NULL;
+static HGDIOBJ s_backOldBmp = NULL;
+static int     s_backW      = 0;
+static int     s_backH      = 0;
 
-    HDC memDC = CreateCompatibleDC(dstDC);
-    HBITMAP bmp = CreateCompatibleBitmap(dstDC, clientW, clientH);
-    HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, bmp);
+static void destroy_route_backbuffer(void) {
+    if (s_backDC) {
+        if (s_backOldBmp) { SelectObject(s_backDC, s_backOldBmp); s_backOldBmp = NULL; }
+        DeleteDC(s_backDC);
+        s_backDC = NULL;
+    }
+    if (s_backDib) {
+        DeleteObject(s_backDib);
+        s_backDib = NULL;
+    }
+    s_backW = 0;
+    s_backH = 0;
+}
+
+static bool ensure_route_backbuffer(HDC refDC, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    if (s_backDC && s_backDib && s_backW == w && s_backH == h) return true;
+    destroy_route_backbuffer();
+    s_backDC = CreateCompatibleDC(refDC);
+    if (!s_backDC) return false;
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    s_backDib = CreateDIBSection(refDC, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!s_backDib) {
+        DeleteDC(s_backDC);
+        s_backDC = NULL;
+        return false;
+    }
+    s_backOldBmp = SelectObject(s_backDC, s_backDib);
+    s_backW = w;
+    s_backH = h;
+    return true;
+}
+
+static void render_route_window(HDC dstDC, int clientW, int clientH) {
+    if (!ensure_route_backbuffer(dstDC, clientW, clientH)) return;
 
     {
-        Graphics g(memDC);
+        Graphics g(s_backDC);
+        g.SetCompositingQuality(CompositingQualityHighSpeed);
+        g.SetInterpolationMode(InterpolationModeLowQuality);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
@@ -1153,10 +1197,7 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
         }
     }
 
-    BitBlt(dstDC, 0, 0, clientW, clientH, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(bmp);
-    DeleteObject(memDC);
+    BitBlt(dstDC, 0, 0, clientW, clientH, s_backDC, 0, 0, SRCCOPY);
 }
 
 static void layout_route_edits(HWND hwnd) {
@@ -1614,6 +1655,7 @@ static LRESULT CALLBACK route_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             s_edits[i].hwnd = NULL;
             s_edits[i].rxIdx = -1;
         }
+        destroy_route_backbuffer();
         s_hwnd = NULL;
         return 0;
     }

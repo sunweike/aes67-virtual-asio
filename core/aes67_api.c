@@ -42,7 +42,7 @@ static void write_endpoint_discovery_file(int port, int active) {
     fprintf(fp,
         "{\n"
         "  \"service\": \"aes67-virtual-asio\",\n"
-        "  \"version\": \"3.6.0\",\n"
+        "  \"version\": \"3.9.0\",\n"
         "  \"active\": true,\n"
         "  \"host\": \"127.0.0.1\",\n"
         "  \"port\": %d,\n"
@@ -167,7 +167,7 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         "{"
         "\"ok\":true,"
         "\"service\":\"aes67-virtual-asio\","
-        "\"version\":\"3.6.0\","
+        "\"version\":\"3.9.0\","
         "\"api_port\":%d,"
         "\"engine_running\":%s,"
         "\"sample_rate\":%d,"
@@ -188,8 +188,11 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         "\"ptp_locked\":%s,"
         "\"ptp_gm_ip\":\"%s\","
         "\"ptp_offset_us\":%.2f,"
+        "\"ptp_ts_source\":\"%s\","
+        "\"tx_core_id\":%d,"
         "\"tx_jitter_p50_us\":%.2f,"
         "\"tx_jitter_p99_us\":%.2f,"
+        "\"tx_jitter_max_us\":%.2f,"
         "\"hw_decoder_online\":%s,"
         "\"hw_fpga_jitter_us\":%.2f,"
         "\"hw_late_packets\":%lld,"
@@ -216,8 +219,11 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         shm->ptp_locked ? "true" : "false",
         gm_esc,
         shm->ptp_offset_us,
+        (shm->ts_source == 2) ? "hardware_1588" : (shm->ts_source ? "ndis_kernel" : "user_qpc"),
+        (int)shm->tx_core_id,
         shm->tx_jitter_p50_us,
         shm->tx_jitter_p99_us,
+        shm->tx_jitter_max_us,
         shm->hw_hb_online ? "true" : "false",
         shm->hw_fpga_max_lat_us,
         (long long)shm->hw_fpga_late_pkts,
@@ -310,7 +316,7 @@ static void handle_client_request(Aes67ApiServer *srv, SOCKET cs) {
     char out[3072];
     if (strcmp(path, "/") == 0 || strcmp(path, "/api/v1/ping") == 0 || strcmp(path, "/ping") == 0) {
         snprintf(out, sizeof(out),
-                 "{\"ok\":true,\"service\":\"aes67-virtual-asio\",\"version\":\"3.6.0\","
+                 "{\"ok\":true,\"service\":\"aes67-virtual-asio\",\"version\":\"3.9.0\","
                  "\"asio_driver\":\"AES67 Virtual ASIO\",\"api_port\":%d,\"pid\":%lu}",
                  srv->bound_port, (unsigned long)GetCurrentProcessId());
         send_http_json(cs, 200, "OK", out);

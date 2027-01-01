@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <shlobj.h>
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
@@ -21,6 +22,7 @@
 #include "../include/asio_abi.h"
 #include "../include/shm_protocol.h"
 #include "route_matrix_ui.h"
+#include "sys_health.h"
 
 using namespace Gdiplus;
 
@@ -41,6 +43,8 @@ using namespace Gdiplus;
 #define TIMER_UI_REFRESH  1
 #define TIMER_AUTO_ROUTER 2
 
+#define STUDIO_VER_WSTR   L"v3.9.0"
+
 #define ID_TRAY_SHOW      1001
 #define ID_TRAY_TOGGLE    1002
 #define ID_TRAY_MUTE      1007
@@ -48,6 +52,9 @@ using namespace Gdiplus;
 #define ID_TRAY_WEB       1004
 #define ID_TRAY_AUTORUN   1005
 #define ID_TRAY_EXIT      1006
+#define ID_TRAY_PRO_MODE  1008
+#define ID_TRAY_ABOUT     1009
+#define ID_TRAY_HEALTH    1010
 
 /* Borderless inset text inputs */
 #define IDC_EDT_CH        2012
@@ -74,6 +81,14 @@ enum CanvasWidgetId {
     CBTN_STOP_TONE,
     CBTN_VOL_MUTE,
     CBTN_VOL_DIM,
+    CBTN_TOGGLE_PRO,
+    CBTN_ABOUT,
+    CBTN_ABOUT_CLOSE,
+    CBTN_ABOUT_GITHUB,
+    CBTN_SYS_HEALTH,
+    CBTN_HEALTH_CLOSE,
+    CBTN_HEALTH_RECHECK,
+    CBTN_HEALTH_OPTIMIZE,
     CSLIDER_MASTER_VOL,
     /* Toggles */
     CTOG_AUTORUN,
@@ -115,9 +130,20 @@ struct EditPill {
     RectF pillRc;
 };
 
-/* Logical base dimensions at 96 DPI */
-static const int BASE_W = 940;
-static const int BASE_H = 816;
+/* Logical base dimensions at 96 DPI (Simple default view vs Pro expanded view) */
+static const int BASE_W        = 940;
+static const int BASE_H_SIMPLE = 532;
+static const int BASE_H_PRO    = 816;
+
+static bool            g_pro_mode    = false;
+static bool            g_about_open  = false;
+static RectF           g_aboutCardRc;
+static SysHealthReport g_healthRep   = {};
+static bool            g_is_installed_ed = false;
+static bool            g_preview_mock    = false;
+static wchar_t         g_exe_dir[MAX_PATH] = {0};
+
+static inline int cur_base_h(void) { return g_pro_mode ? BASE_H_PRO : BASE_H_SIMPLE; }
 
 static HWND            g_hwnd = NULL;
 static HINSTANCE       g_hInst = NULL;
@@ -190,20 +216,220 @@ static float    g_smoothDb[AES67VSC_MAX_CHANNELS];
 static float    g_peakHoldDb[AES67VSC_MAX_CHANNELS];
 static uint64_t g_peakHoldTick[AES67VSC_MAX_CHANNELS];
 
+/* Persistent zero-copy 32-bit DIBSection backbuffer & cached GDI+ Font bank
+ * (eliminates 250+ MB/s win32k kernel DDB churn & 440/sec font lookups on 4K 250%-DPI screens!) */
+static HDC      g_backDC     = NULL;
+static HBITMAP  g_backDib    = NULL;
+static HGDIOBJ  g_backOldBmp = NULL;
+static int      g_backW      = 0;
+static int      g_backH      = 0;
+static uint32_t g_uiTimerTick = 0;
+
+struct UiFontBank {
+    bool        ready;
+    float       scale;
+    FontFamily *ffUI;
+    FontFamily *ffMono;
+    Font       *fTitle;
+    Font       *fSub;
+    Font       *fSec;
+    Font       *fUI;
+    Font       *fBtn;
+    Font       *fSmall;
+    Font       *fMono;
+    Font       *fMeter;
+    Font       *fBadge;
+    Font       *fSpk;
+    Font       *fAbTitle;
+};
+static UiFontBank g_fonts = {};
+
+static void destroy_main_backbuffer(void) {
+    if (g_backDC) {
+        if (g_backOldBmp) { SelectObject(g_backDC, g_backOldBmp); g_backOldBmp = NULL; }
+        DeleteDC(g_backDC);
+        g_backDC = NULL;
+    }
+    if (g_backDib) {
+        DeleteObject(g_backDib);
+        g_backDib = NULL;
+    }
+    g_backW = 0;
+    g_backH = 0;
+}
+
+static bool ensure_main_backbuffer(HDC refDC, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    if (g_backDC && g_backDib && g_backW == w && g_backH == h) return true;
+    destroy_main_backbuffer();
+
+    g_backDC = CreateCompatibleDC(refDC);
+    if (!g_backDC) return false;
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; /* Top-down 32bpp direct user-space DIB */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    g_backDib = CreateDIBSection(refDC, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!g_backDib) {
+        DeleteDC(g_backDC);
+        g_backDC = NULL;
+        return false;
+    }
+    g_backOldBmp = SelectObject(g_backDC, g_backDib);
+    g_backW = w;
+    g_backH = h;
+    return true;
+}
+
+static void destroy_ui_fonts(void) {
+    delete g_fonts.fTitle;   g_fonts.fTitle   = NULL;
+    delete g_fonts.fSub;     g_fonts.fSub     = NULL;
+    delete g_fonts.fSec;     g_fonts.fSec     = NULL;
+    delete g_fonts.fUI;      g_fonts.fUI      = NULL;
+    delete g_fonts.fBtn;     g_fonts.fBtn     = NULL;
+    delete g_fonts.fSmall;   g_fonts.fSmall   = NULL;
+    delete g_fonts.fMono;    g_fonts.fMono    = NULL;
+    delete g_fonts.fMeter;   g_fonts.fMeter   = NULL;
+    delete g_fonts.fBadge;   g_fonts.fBadge   = NULL;
+    delete g_fonts.fSpk;     g_fonts.fSpk     = NULL;
+    delete g_fonts.fAbTitle; g_fonts.fAbTitle = NULL;
+    delete g_fonts.ffUI;     g_fonts.ffUI     = NULL;
+    delete g_fonts.ffMono;   g_fonts.ffMono   = NULL;
+    g_fonts.ready = false;
+    g_fonts.scale = 0.0f;
+}
+
 static inline int S(int px) { return (int)lroundf((float)px * g_uiScale); }
 static inline REAL SF(float px) { return (REAL)(px * g_uiScale); }
 
+static void ensure_ui_fonts(void) {
+    if (g_fonts.ready && fabsf(g_fonts.scale - g_uiScale) <= 0.001f)
+        return;
+    destroy_ui_fonts();
+    g_fonts.ffUI     = new FontFamily(L"Microsoft YaHei UI");
+    g_fonts.ffMono   = new FontFamily(L"Consolas");
+    g_fonts.fTitle   = new Font(g_fonts.ffUI,   SF(16.0f), FontStyleBold,    UnitPixel);
+    g_fonts.fSub     = new Font(g_fonts.ffUI,   SF(11.8f), FontStyleRegular, UnitPixel);
+    g_fonts.fSec     = new Font(g_fonts.ffUI,   SF(13.0f), FontStyleBold,    UnitPixel);
+    g_fonts.fUI      = new Font(g_fonts.ffUI,   SF(12.2f), FontStyleRegular, UnitPixel);
+    g_fonts.fBtn     = new Font(g_fonts.ffUI,   SF(12.2f), FontStyleBold,    UnitPixel);
+    g_fonts.fSmall   = new Font(g_fonts.ffUI,   SF(11.0f), FontStyleRegular, UnitPixel);
+    g_fonts.fMono    = new Font(g_fonts.ffMono, SF(12.0f), FontStyleRegular, UnitPixel);
+    g_fonts.fMeter   = new Font(g_fonts.ffMono, SF(10.5f), FontStyleRegular, UnitPixel);
+    g_fonts.fBadge   = new Font(g_fonts.ffUI,   SF(10.5f), FontStyleBold,    UnitPixel);
+    g_fonts.fSpk     = new Font(g_fonts.ffUI,   SF(9.6f),  FontStyleRegular, UnitPixel);
+    g_fonts.fAbTitle = new Font(g_fonts.ffUI,   SF(17.0f), FontStyleBold,    UnitPixel);
+    g_fonts.scale    = g_uiScale;
+    g_fonts.ready    = true;
+}
+
+#ifndef DWMWA_CLOAKED
+#define DWMWA_CLOAKED 14
+#endif
+
+static int compute_window_visibility_tier(HWND hwnd) {
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+        return 0;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)
+        return 0;
+
+    HWND fg = GetForegroundWindow();
+    HWND routeHwnd  = route_ui_get_hwnd();
+    HWND healthHwnd = sys_health_get_hwnd();
+    if (!fg || fg == hwnd || (routeHwnd && fg == routeHwnd) || (healthHwnd && fg == healthHwnd) ||
+        g_draggingVol || g_openDropId != CWID_NONE || g_tour_active)
+        return 2;
+
+    if (IsWindowVisible(fg) && !IsIconic(fg)) {
+        DWORD fgEx = (DWORD)GetWindowLongW(fg, GWL_EXSTYLE);
+        if ((fgEx & WS_EX_TRANSPARENT) == 0 && (fgEx & WS_EX_LAYERED) == 0) {
+            RECT fgRc = {}, myRc = {};
+            if (GetWindowRect(fg, &fgRc) && GetWindowRect(hwnd, &myRc)) {
+                if (fgRc.left <= myRc.left && fgRc.top <= myRc.top &&
+                    fgRc.right >= myRc.right && fgRc.bottom >= myRc.bottom) {
+                    /* 100% occluded by fullscreen/maximized foreground app (e.g. VisionMPV movie playback) */
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 static void update_main_ui_scale(int clientW, int clientH) {
     if (clientW <= 0 || clientH <= 0) return;
+    int bh = cur_base_h();
     float sx = (float)clientW / (float)BASE_W;
-    float sy = (float)clientH / (float)BASE_H;
+    float sy = (float)clientH / (float)bh;
     float sc = (sx < sy) ? sx : sy;
     if (sc < 0.45f) sc = 0.45f;
     g_uiScale = sc;
     g_extraW = ((float)clientW / sc) - (float)BASE_W;
-    g_extraH = ((float)clientH / sc) - (float)BASE_H;
+    g_extraH = ((float)clientH / sc) - (float)bh;
     if (g_extraW < 0.0f) g_extraW = 0.0f;
     if (g_extraH < 0.0f) g_extraH = 0.0f;
+}
+
+static void detect_install_edition_and_ui_pref(void) {
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wcsncpy(g_exe_dir, exe, MAX_PATH - 1);
+    wchar_t *sl = wcsrchr(g_exe_dir, L'\\');
+    if (sl) *sl = L'\0';
+
+    wchar_t uninst[MAX_PATH] = {0};
+    _snwprintf(uninst, MAX_PATH, L"%ls\\Uninstall.exe", g_exe_dir);
+    g_is_installed_ed = (GetFileAttributesW(uninst) != INVALID_FILE_ATTRIBUTES) ||
+                        (wcsstr(g_exe_dir, L"Program Files") != NULL);
+
+    wchar_t appd[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appd))) {
+        wchar_t p[MAX_PATH] = {0};
+        _snwprintf(p, MAX_PATH, L"%ls\\AES67VirtualSoundcard\\ui_prefs.ini", appd);
+        g_pro_mode = (GetPrivateProfileIntW(L"ui", L"pro_mode", 0, p) != 0);
+    }
+}
+
+static void save_ui_pref(void) {
+    wchar_t appd[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appd))) {
+        wchar_t dir[MAX_PATH] = {0}, p[MAX_PATH] = {0};
+        _snwprintf(dir, MAX_PATH, L"%ls\\AES67VirtualSoundcard", appd);
+        CreateDirectoryW(dir, NULL);
+        _snwprintf(p, MAX_PATH, L"%ls\\ui_prefs.ini", dir);
+        WritePrivateProfileStringW(L"ui", L"pro_mode", g_pro_mode ? L"1" : L"0", p);
+    }
+}
+
+static void sync_edit_visibility(void) {
+    int cmd = (g_pro_mode && !g_about_open) ? SW_SHOW : SW_HIDE;
+    for (size_t i = 0; i < g_editPills.size(); i++) {
+        ShowWindow(g_editPills[i].hwnd, cmd);
+    }
+}
+
+static void refresh_sys_health(void) {
+    const Aes67NicInfo *nic = (g_sel_nic >= 0 && g_sel_nic < g_nic_count) ? &g_nics[g_sel_nic] : NULL;
+    const Aes67Shm *shm = aes67_engine_shm(g_engine);
+    HANDLE hRoMap = NULL;
+    const Aes67Shm *roShm = NULL;
+    if (!shm && g_preview_mock) {
+        hRoMap = OpenFileMappingW(FILE_MAP_READ, FALSE, AES67VSC_SHM_NAME);
+        if (hRoMap) {
+            roShm = (const Aes67Shm *)MapViewOfFile(hRoMap, FILE_MAP_READ, 0, 0, sizeof(Aes67Shm));
+            if (roShm && roShm->magic == AES67VSC_SHM_MAGIC) shm = roShm;
+        }
+    }
+    sys_health_inspect(nic, &g_cfg, shm, &g_healthRep);
+    if (roShm) UnmapViewOfFile(roShm);
+    if (hRoMap) CloseHandle(hRoMap);
 }
 
 static std::wstring utf8_to_wide(const char *s) {
@@ -661,9 +887,7 @@ static void close_dropdown_overlay(void) {
     if (g_openDropId == CWID_NONE) return;
     g_openDropId = CWID_NONE;
     g_openDropHoverIdx = -1;
-    for (size_t i = 0; i < g_editPills.size(); i++) {
-        ShowWindow(g_editPills[i].hwnd, SW_SHOW);
-    }
+    sync_edit_visibility();
     if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
@@ -747,13 +971,19 @@ static void open_dropdown_overlay(int dropId, RectF anchorRc) {
     InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
+static void apply_and_restart_engine(HWND hwnd);
+
 static void commit_dropdown_selection(int idx) {
     int id = g_openDropId;
     close_dropdown_overlay();
     if (idx < 0) return;
 
     switch (id) {
-    case CDROP_NIC:       g_sel_nic = idx; break;
+    case CDROP_NIC:
+        g_sel_nic = idx;
+        refresh_sys_health();
+        if (!g_pro_mode) apply_and_restart_engine(g_hwnd);
+        break;
     case CDROP_SR:        g_sel_sr = idx; break;
     case CDROP_PTIME:     g_sel_ptime = idx; break;
     case CDROP_RXLAT:     g_sel_rxlat = idx; break;
@@ -844,17 +1074,30 @@ static void draw_selector_pill(Graphics &g, Font &font, int id, RectF rc, const 
 }
 
 /* Draw GDI+ rounded container behind borderless inset EDIT controls */
-static void draw_edit_pills(Graphics &g) {
+static void draw_edit_pills(Graphics &g, Font *mockFont = NULL) {
     HWND focused = GetFocus();
     SolidBrush brBg(Color(255, 22, 32, 50));
     Pen penIdle(Color(255, 42, 58, 86), 1.0f);
     Pen penFocus(Color(255, 56, 189, 248), 1.5f);
+    SolidBrush brTxt(Color(255, 241, 245, 249));
 
     for (size_t i = 0; i < g_editPills.size(); i++) {
-        if (!IsWindowVisible(g_editPills[i].hwnd)) continue;
+        bool vis = g_preview_mock ? (g_pro_mode && !g_about_open) : (IsWindowVisible(g_editPills[i].hwnd) != FALSE);
+        if (!vis) continue;
         fill_round_rect(g, g_editPills[i].pillRc, SF(7.0f), brBg);
         draw_round_rect(g, g_editPills[i].pillRc, SF(7.0f),
                         (focused == g_editPills[i].hwnd) ? penFocus : penIdle);
+        if (g_preview_mock && mockFont) {
+            wchar_t txt[64] = {0};
+            GetWindowTextW(g_editPills[i].hwnd, txt, 63);
+            StringFormat sf;
+            DWORD st = (DWORD)GetWindowLongW(g_editPills[i].hwnd, GWL_STYLE);
+            sf.SetAlignment((st & ES_CENTER) ? StringAlignmentCenter : StringAlignmentNear);
+            sf.SetLineAlignment(StringAlignmentCenter);
+            RectF tr = g_editPills[i].pillRc;
+            if (!(st & ES_CENTER)) { tr.X += SF(9); tr.Width -= SF(14); }
+            g.DrawString(txt, -1, mockFont, tr, &sf, &brTxt);
+        }
     }
 }
 
@@ -884,14 +1127,13 @@ static void draw_toggle_switch(Graphics &g, Font &font, int id, REAL x, REAL y,
 }
 
 static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
-    if (clientW <= 0 || clientH <= 0) return;
-
-    HDC memDC = CreateCompatibleDC(dstDC);
-    HBITMAP bmp = CreateCompatibleBitmap(dstDC, clientW, clientH);
-    HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, bmp);
+    if (!ensure_main_backbuffer(dstDC, clientW, clientH)) return;
+    ensure_ui_fonts();
 
     {
-        Graphics g(memDC);
+        Graphics g(g_backDC);
+        g.SetCompositingQuality(CompositingQualityHighSpeed);
+        g.SetInterpolationMode(InterpolationModeLowQuality);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
@@ -901,19 +1143,52 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         /* Deep obsidian studio backdrop */
         g.Clear(Color(255, 11, 15, 23));
 
-        FontFamily ffUI(L"Microsoft YaHei UI");
-        FontFamily ffMono(L"Consolas");
-        Font fTitle(&ffUI, SF(16.0f), FontStyleBold, UnitPixel);
-        Font fSub(&ffUI, SF(11.8f), FontStyleRegular, UnitPixel);
-        Font fSec(&ffUI, SF(13.0f), FontStyleBold, UnitPixel);
-        Font fUI(&ffUI, SF(12.2f), FontStyleRegular, UnitPixel);
-        Font fBtn(&ffUI, SF(12.2f), FontStyleBold, UnitPixel);
-        Font fSmall(&ffUI, SF(11.0f), FontStyleRegular, UnitPixel);
-        Font fMono(&ffMono, SF(12.0f), FontStyleRegular, UnitPixel);
-        Font fMeter(&ffMono, SF(10.5f), FontStyleRegular, UnitPixel);
+        Font &fTitle   = *g_fonts.fTitle;
+        Font &fSub     = *g_fonts.fSub;
+        Font &fSec     = *g_fonts.fSec;
+        Font &fUI      = *g_fonts.fUI;
+        Font &fBtn     = *g_fonts.fBtn;
+        Font &fSmall   = *g_fonts.fSmall;
+        Font &fMono    = *g_fonts.fMono;
+        Font &fMeter   = *g_fonts.fMeter;
+        Font &fBadge   = *g_fonts.fBadge;
+        Font &fSpk     = *g_fonts.fSpk;
+        Font &fAbTitle = *g_fonts.fAbTitle;
 
         Aes67Shm *shm = aes67_engine_shm(g_engine);
-        bool running = aes67_engine_is_running(g_engine) != 0;
+        static Aes67Shm *s_mockShm = NULL;
+        if (g_preview_mock && !shm) {
+            if (!s_mockShm) s_mockShm = (Aes67Shm *)calloc(1, sizeof(Aes67Shm));
+            if (s_mockShm) {
+                s_mockShm->engine_running = 1;
+                s_mockShm->ptp_locked = 1;
+                s_mockShm->ts_source = 2;
+                s_mockShm->tx_core_id = 10;
+                s_mockShm->sample_rate = g_cfg.sample_rate;
+                s_mockShm->num_channels = g_cfg.num_channels;
+                s_mockShm->master_vol_db = g_cfg.master_vol_db;
+                s_mockShm->max_vol_db = g_cfg.max_vol_db;
+                s_mockShm->anticlip_enabled = g_cfg.anticlip_enabled;
+                s_mockShm->test_tone_channel = -1;
+                s_mockShm->ptp_offset_us = -0.8;
+                s_mockShm->ptp_drift_ppm = 4.12;
+                s_mockShm->ptp_path_delay_us = 124.5;
+                s_mockShm->hw_hb_online = 1;
+                s_mockShm->hw_fpga_max_lat_us = 20.8;
+                s_mockShm->num_flows = 2;
+                s_mockShm->wire_bitrate_mbps = 14.8;
+                s_mockShm->packet_payload_bytes = 1164;
+                s_mockShm->tx_packets_sent = 128400;
+                s_mockShm->rtp_port = 5004;
+                strcpy(s_mockShm->ptp_gm_ip, "169.254.8.22");
+                strcpy(s_mockShm->ptp_gm_id, "00-1D-C1-FF-FE-08-16-00");
+                strcpy(s_mockShm->stream_names[0], "AES67VSC-Ch1-8");
+                strcpy(s_mockShm->flow_ips[0], "239.69.10.1");
+                for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++) s_mockShm->peak_db[c] = -120.0f;
+                shm = s_mockShm;
+            }
+        }
+        bool running = g_preview_mock ? true : (aes67_engine_is_running(g_engine) != 0);
         bool locked  = running && shm && shm->ptp_locked;
 
         SolidBrush brCard(Color(255, 17, 23, 35));
@@ -946,39 +1221,53 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
 
         /* Render right-hand action buttons first so left-hand title & subtitle strictly respect btnLeft */
         REAL btnRight = rcHero.X + rcHero.Width - SF(14);
-        draw_pill_btn(g, fUI, CBTN_DECODER_WEB,
-                      RectF(btnRight - SF(84), SF(27), SF(84), SF(32)),
-                      L"解码器后台", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
-                      Color(255, 48, 66, 94), Color(255, 186, 230, 253));
-        btnRight -= SF(90);
 
-        draw_pill_btn(g, fBtn, CBTN_DANTE_CTRL,
-                      RectF(btnRight - SF(82), SF(27), SF(82), SF(32)),
-                      L"内置路由", Color(255, 14, 116, 144), Color(255, 8, 145, 178),
-                      Color(255, 56, 189, 248), Color(255, 240, 249, 255));
-        btnRight -= SF(88);
+        draw_pill_btn(g, fUI, CBTN_ABOUT,
+                      RectF(btnRight - SF(52), SF(27), SF(52), SF(32)),
+                      L"关于", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
+                      Color(255, 48, 66, 94), Color(255, 203, 213, 225));
+        btnRight -= SF(58);
 
-        if (g_asio_registered) {
-            draw_pill_btn(g, fUI, CBTN_UNREG_ASIO,
-                          RectF(btnRight - SF(52), SF(27), SF(52), SF(32)),
-                          L"卸载", Color(255, 24, 34, 52), Color(255, 68, 30, 42),
-                          Color(255, 48, 66, 94), Color(255, 180, 192, 210));
-            btnRight -= SF(58);
-        }
-
-        draw_pill_btn(g, fBtn, CBTN_REG_ASIO,
+        draw_pill_btn(g, fUI, CBTN_TOGGLE_PRO,
                       RectF(btnRight - SF(80), SF(27), SF(80), SF(32)),
-                      g_asio_registered ? L"重新注册" : L"注册驱动",
-                      g_asio_registered ? Color(255, 24, 34, 52) : Color(255, 37, 99, 235),
-                      g_asio_registered ? Color(255, 36, 51, 76) : Color(255, 59, 130, 246),
-                      g_asio_registered ? Color(255, 48, 66, 94) : Color(255, 96, 165, 250),
-                      Color(255, 248, 250, 252));
+                      g_pro_mode ? L"✓ 专业模式" : L"专业模式",
+                      g_pro_mode ? Color(255, 30, 58, 95) : Color(255, 24, 34, 52),
+                      Color(255, 36, 68, 108),
+                      g_pro_mode ? Color(255, 56, 189, 248) : Color(255, 48, 66, 94),
+                      g_pro_mode ? Color(255, 186, 230, 253) : Color(255, 203, 213, 225));
         btnRight -= SF(86);
 
-        REAL btnLeft = btnRight - SF(96);
+        {
+            bool hasWarn = (g_healthRep.ready && g_healthRep.fixable_count > 0);
+            draw_pill_btn(g, fUI, CBTN_SYS_HEALTH,
+                          RectF(btnRight - SF(82), SF(27), SF(82), SF(32)),
+                          hasWarn ? L"⚡ 系统调优" : L"✓ 系统体检",
+                          hasWarn ? Color(255, 120, 53, 15) : Color(255, 15, 48, 44),
+                          hasWarn ? Color(255, 146, 64, 14) : Color(255, 20, 68, 60),
+                          hasWarn ? Color(255, 245, 158, 11) : Color(255, 52, 211, 153),
+                          hasWarn ? Color(255, 254, 243, 199) : Color(255, 167, 243, 208));
+            btnRight -= SF(88);
+        }
+
+        draw_pill_btn(g, fBtn, CBTN_DANTE_CTRL,
+                      RectF(btnRight - SF(80), SF(27), SF(80), SF(32)),
+                      L"内置路由", Color(255, 14, 116, 144), Color(255, 8, 145, 178),
+                      Color(255, 56, 189, 248), Color(255, 240, 249, 255));
+        btnRight -= SF(86);
+
+        if (!g_asio_registered) {
+            draw_pill_btn(g, fBtn, CBTN_REG_ASIO,
+                          RectF(btnRight - SF(80), SF(27), SF(80), SF(32)),
+                          L"注册驱动",
+                          Color(255, 37, 99, 235), Color(255, 59, 130, 246),
+                          Color(255, 96, 165, 250), Color(255, 248, 250, 252));
+            btnRight -= SF(86);
+        }
+
+        REAL btnLeft = btnRight - SF(86);
         draw_pill_btn(g, fBtn, CBTN_START_STOP,
-                      RectF(btnLeft, SF(27), SF(96), SF(32)),
-                      running ? L"■  停止引擎" : L"▶  启动引擎",
+                      RectF(btnLeft, SF(27), SF(86), SF(32)),
+                      running ? L"■  停止" : L"▶  启动",
                       running ? Color(255, 190, 24, 60) : Color(255, 5, 150, 105),
                       running ? Color(255, 225, 29, 72) : Color(255, 16, 185, 129),
                       running ? Color(255, 244, 63, 94) : Color(255, 52, 211, 153),
@@ -992,24 +1281,127 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         REAL heroTxtW = btnLeft - SF(74);
         if (heroTxtW < SF(200)) heroTxtW = SF(200);
 
-        const wchar_t *heroTitle = locked
-            ? L"AES67 虚拟声卡 Studio  ·  PTPv2 主时钟已锁定"
-            : (running ? L"AES67 虚拟声卡 Studio  ·  等待解码器时钟..."
-                       : L"AES67 虚拟声卡 Studio  ·  引擎已停止");
-        g.DrawString(heroTitle, -1, &fTitle, RectF(SF(62), SF(19), heroTxtW, SF(26)), &heroSf, &brTextMain);
+        const wchar_t *appBrand = L"AES67 虚拟声卡 Studio";
+        g.DrawString(appBrand, -1, &fTitle, PointF(SF(62), SF(19)), &brTextMain);
+        RectF brandBox;
+        g.MeasureString(appBrand, -1, &fTitle, PointF(SF(62), SF(19)), &brandBox);
 
-        const wchar_t *subLine = g_asio_registered
-            ? L"✓ ASIO 驱动已就绪 (AES67 Virtual ASIO)  ·  六重防爆音已激活"
-            : L"⚠ ASIO 驱动未注册 — 点击右侧「注册驱动」即可在视界 MPV 中选用";
-        g.DrawString(subLine, -1, &fSub, RectF(SF(62), SF(47), heroTxtW, SF(20)), &heroSf,
-                     g_asio_registered ? &brAccentGreen : &brAccentAmber);
+        /* Sleek Version + Install/Portable Edition Badge right beside title */
+        wchar_t verBadge[48];
+        _snwprintf(verBadge, 48, L"%ls · %ls", STUDIO_VER_WSTR, g_is_installed_ed ? L"安装版" : L"便携版");
+        REAL badgeX = brandBox.X + brandBox.Width + SF(8);
+        REAL badgeW = SF(94);
+        if (badgeX + badgeW < btnLeft - SF(10)) {
+            RectF vbRc(badgeX, SF(21), badgeW, SF(20));
+            SolidBrush brVbBg(g_is_installed_ed ? Color(42, 16, 185, 129) : Color(42, 56, 189, 248));
+            Pen penVb(g_is_installed_ed ? Color(170, 52, 211, 153) : Color(170, 56, 189, 248), 1.0f);
+            fill_round_rect(g, vbRc, SF(10), brVbBg);
+            draw_round_rect(g, vbRc, SF(10), penVb);
+            StringFormat csfVb;
+            csfVb.SetAlignment(StringAlignmentCenter);
+            csfVb.SetLineAlignment(StringAlignmentCenter);
+            SolidBrush brVbTxt(g_is_installed_ed ? Color(255, 110, 231, 183) : Color(255, 125, 211, 252));
+            g.DrawString(verBadge, -1, &fBadge, vbRc, &csfVb, &brVbTxt);
+            g_hits.push_back({CBTN_ABOUT, vbRc});
+        }
 
-        /* =========================================================
-         * 2. CONFIGURATION CARD (y = 96 .. 330)
-         * ========================================================= */
+        wchar_t subBuf[220];
+        Brush *subBrush = &brAccentGreen;
+        if (!g_asio_registered) {
+            wcscpy(subBuf, L"⚠ ASIO 驱动未注册 — 点击右侧「注册驱动」即可在视界 MPV 中选用");
+            subBrush = &brAccentAmber;
+        } else if (!running) {
+            wcscpy(subBuf, L"○ 音频引擎已暂停 — 点击右侧「▶ 启动」即可恢复音频输出");
+            subBrush = &brTextMuted;
+        } else if (shm && shm->client_streaming) {
+            std::wstring cname = shm->client_name[0] ? utf8_to_wide(shm->client_name) : L"ASIO 播放器";
+            long long drops = (long long)(shm->stat_underruns + shm->hw_fpga_late_pkts);
+            _snwprintf(subBuf, 220, L"▶ 正在无损播放: %ls (%d 声道 · %ls)  ·  %ls",
+                       cname.c_str(), g_cfg.num_channels,
+                       (drops == 0) ? L"零丢包" : L"运行中",
+                       locked ? ((shm->ts_source == 2) ? L"IEEE1588 硬件时钟已锁" : L"硬件主时钟已同步")
+                              : L"本机高精度时钟驱动");
+            subBrush = &brAccentGreen;
+        } else if (locked) {
+            wchar_t rsum[128] = {0};
+            int aesLk = 0, rxTot = 0;
+            route_ui_get_summary(rsum, 128, &aesLk, &rxTot);
+            if (aesLk > 0) {
+                _snwprintf(subBuf, 220, L"✓ 已连接解码器 (%ls · 零丢包)  ·  打开视界 MPV 即可出声", rsum);
+            } else {
+                _snwprintf(subBuf, 220, L"✓ 解码器硬件时钟已锁定 (%d 声道就绪 · 零丢包)  ·  打开视界 MPV 即可出声",
+                           g_cfg.num_channels);
+            }
+            subBrush = &brAccentGreen;
+        } else {
+            wcscpy(subBuf, L"○ 待机保活中 · 等待解码器通电上线（通电后 <0.2 秒自动连接锁流）");
+            subBrush = &brAccentAmber;
+        }
+        g.DrawString(subBuf, -1, &fSub, RectF(SF(62), SF(47), heroTxtW, SF(20)), &heroSf, subBrush);
+
         const float ew = g_extraW;
         const float eh = g_extraH;
-        RectF rcCfg(SF(16), SF(96), (REAL)clientW - SF(32), SF(234));
+
+        if (!g_pro_mode) {
+            /* =========================================================
+             * 2A. FRIENDLY SIMPLE MODE CARD (y = 94 .. 180)
+             * ========================================================= */
+            RectF rcSimple(SF(16), SF(94), (REAL)clientW - SF(32), SF(86));
+            fill_round_rect(g, rcSimple, SF(12), brCard);
+            draw_round_rect(g, rcSimple, SF(12), penCard);
+
+            g.DrawString(L"音箱规格", -1, &fSec, PointF(SF(30), SF(107)), &brAccentCyan);
+            struct SimplePreset { int id; int ch; const wchar_t *lbl; REAL w; };
+            SimplePreset sp[] = {
+                {CPRESET_2,  2,  L"2.0 立体声",   74.0f},
+                {CPRESET_6,  6,  L"5.1 环绕",     64.0f},
+                {CPRESET_8,  8,  L"7.1 环绕",     64.0f},
+                {CPRESET_10, 10, L"5.1.4",        54.0f},
+                {CPRESET_12, 12, L"7.1.4 全景声", 88.0f},
+                {CPRESET_16, 16, L"9.1.6 全景声", 88.0f}
+            };
+            REAL spx = SF(106.0f);
+            bool hitStd = false;
+            for (int i = 0; i < 6; i++) {
+                REAL pw = SF(sp[i].w);
+                bool act = (g_cfg.num_channels == sp[i].ch);
+                if (act) hitStd = true;
+                draw_pill_btn(g, fSmall, sp[i].id,
+                              RectF(spx, SF(105), pw, SF(24)), sp[i].lbl,
+                              act ? Color(255, 14, 116, 144) : Color(255, 24, 34, 52),
+                              Color(255, 8, 145, 178),
+                              act ? Color(255, 56, 189, 248) : Color(255, 42, 58, 86),
+                              act ? Color(255, 255, 255, 255) : Color(255, 186, 198, 216), 6.0f);
+                spx += pw + SF(6);
+            }
+            if (!hitStd) {
+                wchar_t custLbl[32];
+                _snwprintf(custLbl, 32, L"自定义 %d 通道", g_cfg.num_channels);
+                draw_pill_btn(g, fSmall, CBTN_TOGGLE_PRO,
+                              RectF(spx, SF(105), SF(92), SF(24)), custLbl,
+                              Color(255, 14, 116, 144), Color(255, 8, 145, 178),
+                              Color(255, 56, 189, 248), Color(255, 255, 255, 255), 6.0f);
+            }
+
+            draw_toggle_switch(g, fUI, CTOG_AUTORUN, (REAL)clientW - SF(132), SF(107),
+                               g_autorun_on, L"开机自启", SF(104));
+
+            g.DrawString(L"输出网卡", -1, &fUI, PointF(SF(30), SF(145)), &brTextMuted);
+            std::wstring nicText = format_nic_item(g_sel_nic);
+            draw_selector_pill(g, fUI, CDROP_NIC, RectF(SF(106), SF(140), SF(646.0f + ew), SF(28)), nicText.c_str());
+            draw_pill_btn(g, fUI, CBTN_REFRESH_NIC,
+                          RectF(SF(760.0f + ew), SF(140), SF(56), SF(28)),
+                          L"刷新", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
+                          Color(255, 48, 66, 94), Color(255, 226, 232, 240), 7.0f);
+            draw_pill_btn(g, fUI, CBTN_DECODER_WEB,
+                          RectF(SF(822.0f + ew), SF(140), SF(86), SF(28)),
+                          L"解码器后台", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
+                          Color(255, 48, 66, 94), Color(255, 186, 230, 253), 7.0f);
+        } else {
+            /* =========================================================
+             * 2B. PRO ENGINEERING CONFIGURATION & BENTO TELEMETRY (y = 96 .. 486)
+             * ========================================================= */
+            RectF rcCfg(SF(16), SF(96), (REAL)clientW - SF(32), SF(234));
         fill_round_rect(g, rcCfg, SF(12), brCard);
         draw_round_rect(g, rcCfg, SF(12), penCard);
 
@@ -1042,7 +1434,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         }
 
         /* Draw rounded pills behind all borderless inset EDIT boxes */
-        draw_edit_pills(g);
+        draw_edit_pills(g, &fUI);
 
         /* Row 1: NIC Binding */
         g.DrawString(L"绑定网卡", -1, &fUI, PointF(SF(30), SF(145)), &brTextMuted);
@@ -1116,19 +1508,20 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             wchar_t rsum[128] = {0};
             int aesLk = 0, rxTot = 0;
             route_ui_get_summary(rsum, 128, &aesLk, &rxTot);
+            const wchar_t *ts_lbl_w = (shm->ts_source == 2) ? L"IEEE1588硬件戳"
+                                    : (shm->ts_source ? L"NDIS内核戳" : L"高精度QPC");
+            const char *ts_lbl_a = (shm->ts_source == 2) ? "IEEE1588硬件戳"
+                                 : (shm->ts_source ? "NDIS内核戳" : "高精度QPC");
             if (rsum[0]) {
                 wchar_t b2w[220];
                 _snwprintf(b2w, 220, L"延时 %.1f us (%ls)  ·  %ls",
-                           shm->ptp_path_delay_us,
-                           shm->ts_source ? L"NDIS内核戳" : L"高精度QPC",
-                           rsum);
+                           shm->ptp_path_delay_us, ts_lbl_w, rsum);
                 g.DrawString(b2w, -1, &fSmall, PointF(rcA.X + SF(14), rcA.Y + SF(47)),
                              (aesLk > 0) ? &brAccentGreen : &brAccentCyan);
             } else {
                 char b2[160];
                 snprintf(b2, sizeof(b2), "GM: %s (域 %d)  ·  路径延时 %.1f us  ·  %s",
-                         shm->ptp_gm_id, (int)shm->ptp_domain, shm->ptp_path_delay_us,
-                         shm->ts_source ? "NDIS内核戳" : "高精度QPC");
+                         shm->ptp_gm_id, (int)shm->ptp_domain, shm->ptp_path_delay_us, ts_lbl_a);
                 g.DrawString(utf8_to_wide(b2).c_str(), -1, &fSmall, PointF(rcA.X + SF(14), rcA.Y + SF(47)), &brTextMuted);
             }
         } else if (running) {
@@ -1242,11 +1635,13 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             g.DrawString(L"等待宿主接入 (视界 MPV / REAPER / REW)", -1, &fUI,
                          PointF(rcD.X + SF(14), rcD.Y + SF(32)), &brTextMuted);
         }
+        } /* end g_pro_mode */
 
         /* =========================================================
-         * 3.5. 32-BIT FLOAT STUDIO DIGITAL PREAMP & ANTI-CLIP CARD (y = 496 .. 558)
+         * 3.5. 32-BIT FLOAT STUDIO DIGITAL PREAMP & ANTI-CLIP CARD
          * ========================================================= */
-        RectF rcPre(SF(16), SF(496), (REAL)clientW - SF(32), SF(62));
+        REAL preY = g_pro_mode ? SF(496.0f) : SF(190.0f);
+        RectF rcPre(SF(16), preY, (REAL)clientW - SF(32), SF(64));
         g_preampCardRc = rcPre;
         fill_round_rect(g, rcPre, SF(11), brCard);
         draw_round_rect(g, rcPre, SF(11), penCard);
@@ -1269,10 +1664,10 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         }
 
         {
-            int apiPort = aes67_api_get_port(g_api_srv);
+            int apiPort = g_preview_mock ? 18670 : aes67_api_get_port(g_api_srv);
             wchar_t apiTxt[128];
             if (apiPort > 0) {
-                _snwprintf(apiTxt, 128, L"✓ 视界 MPV 本地联动 API 在线 (http://127.0.0.1:%d/api/v1)", apiPort);
+                _snwprintf(apiTxt, 128, L"✓ 视界 MPV 本地联动已就绪 (127.0.0.1:%d)", apiPort);
             } else {
                 wcscpy(apiTxt, L"○ 本地联动 API 未启用");
             }
@@ -1284,7 +1679,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                          &apiRsf, (apiPort > 0) ? &brAccentGreen : &brTextMuted);
         }
 
-        /* Interactive Studio Fader Track (x = 30..260+ew, w = 230+ew) */
+        /* Interactive Studio Fader Track (x = 30..256+ew, w = 226+ew) */
         {
             float curVolDb = shm ? shm->master_vol_db : g_cfg.master_vol_db;
             float maxVolDb = shm ? shm->max_vol_db    : g_cfg.max_vol_db;
@@ -1299,21 +1694,19 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             if (volNorm < 0.0f) volNorm = 0.0f;
             if (volNorm > maxNorm) volNorm = maxNorm;
 
-            REAL trX = SF(30), trY = SF(534), trW = SF(226.0f + ew), trH = SF(8);
-            g_volTrackRc = RectF(trX, SF(523), trW, SF(28));
+            REAL trX = SF(30), trY = preY + SF(38), trW = SF(226.0f + ew), trH = SF(8);
+            g_volTrackRc = RectF(trX, preY + SF(27), trW, SF(28));
 
             SolidBrush brTrBg(Color(255, 11, 16, 26));
             Pen penTr(Color(255, 36, 50, 74), 1.0f);
             fill_round_rect(g, RectF(trX, trY, trW, trH), SF(4), brTrBg);
 
-            /* Shade locked safety-ceiling zone on right end of fader when maxVolDb < 0 dB */
             if (maxNorm < 0.995f) {
                 REAL lockX = trX + trW * maxNorm;
                 SolidBrush brLockZone(Color(75, 190, 24, 60));
                 fill_round_rect(g, RectF(lockX, trY, (trX + trW) - lockX, trH), SF(3), brLockZone);
             }
 
-            /* Active gradient fill */
             REAL fillW = trW * volNorm;
             if (fillW > SF(3.0f)) {
                 Color cL = isMuted ? Color(255, 100, 116, 139)
@@ -1325,14 +1718,12 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             }
             draw_round_rect(g, RectF(trX, trY, trW, trH), SF(4), penTr);
 
-            /* Safety ceiling lock marker line */
             if (maxNorm < 0.995f) {
                 REAL lx = trX + trW * maxNorm;
                 Pen lockPen(Color(255, 244, 63, 94), SF(2.0f));
                 g.DrawLine(&lockPen, lx, trY - SF(4), lx, trY + trH + SF(4));
             }
 
-            /* Sleek fader thumb */
             REAL kx = trX + fillW;
             REAL ky = trY + trH * 0.5f;
             bool slHov = g_draggingVol || (g_openDropId == CWID_NONE && g_hoverId == CSLIDER_MASTER_VOL);
@@ -1344,9 +1735,8 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             g.DrawEllipse(&penThumb, kx - SF(6.5f), ky - SF(6.5f), SF(13), SF(13));
             g_hits.push_back({CSLIDER_MASTER_VOL, g_volTrackRc});
 
-            /* Live dB + % Readout Badge (x = 270+ew..386+ew, w = 116) */
             bool grActive = (acOn && curGrDb < -0.1f && !isMuted);
-            RectF rdRc(SF(270.0f + ew), SF(524), SF(116), SF(27));
+            RectF rdRc(SF(270.0f + ew), preY + SF(28), SF(116), SF(27));
             Color rdBg  = isMuted  ? Color(55, 190, 24, 60)
                         : ((isDimmed || grActive) ? Color(45, 217, 119, 6) : Color(255, 13, 20, 33));
             Color rdBrd = isMuted  ? Color(255, 244, 63, 94)
@@ -1373,9 +1763,8 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             csfRd.SetLineAlignment(StringAlignmentCenter);
             g.DrawString(rdTxt, -1, &fMono, rdRc, &csfRd, &brRdFg);
 
-            /* Mute & Dim -20dB pills */
             draw_pill_btn(g, fUI, CBTN_VOL_MUTE,
-                          RectF(SF(393.0f + ew), SF(524), SF(54), SF(27)),
+                          RectF(SF(393.0f + ew), preY + SF(28), SF(54), SF(27)),
                           isMuted ? L"取消静" : L"静音",
                           isMuted ? Color(255, 190, 24, 60) : Color(255, 24, 34, 52),
                           isMuted ? Color(255, 225, 29, 72) : Color(255, 36, 51, 76),
@@ -1383,32 +1772,31 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                           Color(255, 248, 250, 252), 6.5f);
 
             draw_pill_btn(g, fUI, CBTN_VOL_DIM,
-                          RectF(SF(453.0f + ew), SF(524), SF(78), SF(27)),
+                          RectF(SF(453.0f + ew), preY + SF(28), SF(78), SF(27)),
                           L"闪避-20dB",
                           isDimmed ? Color(255, 180, 83, 9)  : Color(255, 24, 34, 52),
                           isDimmed ? Color(255, 217, 119, 6) : Color(255, 36, 51, 76),
                           isDimmed ? Color(255, 251, 191, 36): Color(255, 48, 66, 94),
                           Color(255, 241, 245, 249), 6.5f);
 
-            /* Pure Power-Amp Safety Ceiling Lock */
-            g.DrawString(L"上限锁", -1, &fSmall, PointF(SF(539.0f + ew), SF(530)), &brTextMuted);
+            g.DrawString(L"上限锁", -1, &fSmall, PointF(SF(539.0f + ew), preY + SF(34)), &brTextMuted);
             draw_selector_pill(g, fSmall, CDROP_VOL_MAX,
-                               RectF(SF(580.0f + ew), SF(524), SF(112), SF(27)),
+                               RectF(SF(580.0f + ew), preY + SF(28), SF(112), SF(27)),
                                kVolMaxItems[g_sel_vol_max]);
 
-            /* 1.0ms Lookahead Multi-Channel Anti-Clip Toggle */
-            draw_toggle_switch(g, fSmall, CTOG_ANTICLIP, SF(702.0f + ew), SF(528),
+            draw_toggle_switch(g, fSmall, CTOG_ANTICLIP, SF(702.0f + ew), preY + SF(32),
                                acOn, L"防削波", SF(88));
 
-            /* Sofa Remote / Multimedia Volume Keys Hook Toggle */
-            draw_toggle_switch(g, fSmall, CTOG_MEDIA_KEYS, SF(802.0f + ew), SF(528),
+            draw_toggle_switch(g, fSmall, CTOG_MEDIA_KEYS, SF(802.0f + ew), preY + SF(32),
                                g_cfg.media_keys_enabled != 0, L"遥控音量", SF(106));
         }
 
         /* =========================================================
-         * 4. PRO STUDIO LED PEAK-HOLD METER BRIDGE (y = 568 .. 760 + eh)
+         * 4. PRO STUDIO LED PEAK-HOLD METER BRIDGE
          * ========================================================= */
-        RectF rcM(SF(16), SF(568), (REAL)clientW - SF(32), SF(194.0f + eh));
+        REAL mCardY = g_pro_mode ? SF(568.0f) : SF(264.0f);
+        REAL mCardH = g_pro_mode ? SF(194.0f + eh) : SF(218.0f + eh);
+        RectF rcM(SF(16), mCardY, (REAL)clientW - SF(32), mCardH);
         fill_round_rect(g, rcM, SF(12), brCard);
         draw_round_rect(g, rcM, SF(12), penCard);
 
@@ -1500,18 +1888,20 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
 
             fill_round_rect(g, wellRc, SF(4.5f), brWell);
 
-            /* Subtle unlit studio LED segment dividers inside each meter well */
+            /* Subtle unlit studio LED segment dividers inside each meter well (crisp integer horizontal lines) */
             int segs = (rows == 1) ? 16 : 8;
+            g.SetSmoothingMode(SmoothingModeNone);
             for (int sg = 1; sg < segs; sg++) {
-                REAL sy = wellRc.Y + (wellRc.Height * (REAL)sg) / (REAL)segs;
-                g.DrawLine(&penLedSlot, wellRc.X + 2.0f, sy, wellRc.X + wellRc.Width - 2.0f, sy);
+                int sy = (int)(wellRc.Y + (wellRc.Height * (REAL)sg) / (REAL)segs);
+                g.DrawLine(&penLedSlot, (int)(wellRc.X + 2.0f), sy, (int)(wellRc.X + wellRc.Width - 2.0f), sy);
             }
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
 
             float raw_db = (running && shm) ? shm->peak_db[c] : -120.0f;
             if (raw_db >= g_smoothDb[c]) {
                 g_smoothDb[c] = raw_db;
             } else {
-                g_smoothDb[c] -= 1.1f;
+                g_smoothDb[c] -= 1.25f;
                 if (g_smoothDb[c] < raw_db) g_smoothDb[c] = raw_db;
             }
             if (raw_db >= g_peakHoldDb[c] || (now_ms - g_peakHoldTick[c]) > 1800) {
@@ -1519,7 +1909,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                     g_peakHoldDb[c] = raw_db;
                     g_peakHoldTick[c] = now_ms;
                 } else {
-                    g_peakHoldDb[c] -= 0.8f;
+                    g_peakHoldDb[c] -= 0.9f;
                     if (g_peakHoldDb[c] < -120.0f) g_peakHoldDb[c] = -120.0f;
                 }
             }
@@ -1543,12 +1933,15 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
 
                 /* Crisp LED segment cuts over active bar */
                 Pen penActiveCut(Color(95, 11, 16, 26), 1.0f);
+                g.SetSmoothingMode(SmoothingModeNone);
                 for (int sg = 1; sg < segs; sg++) {
                     REAL sy = wellRc.Y + (wellRc.Height * (REAL)sg) / (REAL)segs;
                     if (sy >= fillRc.Y) {
-                        g.DrawLine(&penActiveCut, wellRc.X + 1.5f, sy, wellRc.X + wellRc.Width - 1.5f, sy);
+                        int isy = (int)sy;
+                        g.DrawLine(&penActiveCut, (int)(wellRc.X + 1.5f), isy, (int)(wellRc.X + wellRc.Width - 1.5f), isy);
                     }
                 }
+                g.SetSmoothingMode(SmoothingModeAntiAlias);
             }
 
             float holdNorm = (g_peakHoldDb[c] + 60.0f) / 60.0f;
@@ -1582,7 +1975,6 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                     if (stdRole[0]) _snwprintf(spk, 32, L"%ls", stdRole);
                 }
                 if (spk[0]) {
-                    Font fSpk(&ffUI, SF(9.6f), FontStyleRegular, UnitPixel);
                     SolidBrush brSpk((activeToneCh == c) ? Color(255, 253, 224, 71)
                                    : (hasDecoderSpkLabel ? Color(255, 125, 211, 252) : Color(255, 148, 163, 184)));
                     RectF spkRc(x - SF(5), bot + SF(16), barW + SF(10), SF(15));
@@ -1592,10 +1984,10 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         }
 
         /* =========================================================
-         * 5. BOTTOM SPEAKER TEST & AUTO-TOUR BAR (y = 771+eh .. 803+eh)
+         * 5. BOTTOM SPEAKER TEST & AUTO-TOUR BAR
          * ========================================================= */
-        REAL by = SF(771.0f + eh);
-        REAL bty = SF(776.0f + eh);
+        REAL by = g_pro_mode ? SF(771.0f + eh) : SF(492.0f + eh);
+        REAL bty = by + SF(5.0f);
         g.DrawString(L"测试信号:", -1, &fUI, PointF(SF(20), bty), &brTextMuted);
         draw_selector_pill(g, fUI, CDROP_TONE_TYPE, RectF(SF(84), by, SF(166), SF(28)),
                            kToneTypeItems[g_sel_tone_type]);
@@ -1622,8 +2014,10 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         StringFormat rsf;
         rsf.SetAlignment(StringAlignmentFar);
         rsf.SetLineAlignment(StringAlignmentCenter);
-        RectF tipRc(SF(718), by, (REAL)clientW - SF(734), SF(28));
-        g.DrawString(L"关闭窗口将自动驻留托盘持续保活", -1, &fSmall, tipRc, &rsf, &brTextMuted);
+        rsf.SetFormatFlags(StringFormatFlagsNoWrap);
+        RectF tipRc(SF(714), by, (REAL)clientW - SF(730), SF(28));
+        g.DrawString(g_pro_mode ? L"关闭窗口自动驻留托盘持续保活" : L"关闭驻留托盘 · 右上切专业模式",
+                     -1, &fSmall, tipRc, &rsf, &brTextMuted);
 
         /* =========================================================
          * 6. FLOATING DARK DROPDOWN OVERLAY (if open)
@@ -1670,12 +2064,131 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                 g.DrawString(g_openDropItems[i].c_str(), -1, &fUI, tRc, &isf, &itBr);
             }
         }
+
+        /* =========================================================
+         * 7. MODAL "ABOUT & VERSION CENTER" STUDIO OVERLAY CARD
+         * ========================================================= */
+        if (g_about_open) {
+            g_hits.clear();
+            g_meterRects.clear();
+
+            SolidBrush brDim(Color(200, 6, 9, 16));
+            g.FillRectangle(&brDim, 0, 0, clientW, clientH);
+
+            REAL aw = SF(556.0f), ah = SF(368.0f);
+            REAL ax = ((REAL)clientW - aw) * 0.5f;
+            REAL ay = ((REAL)clientH - ah) * 0.5f;
+            if (ax < SF(12)) ax = SF(12);
+            if (ay < SF(12)) ay = SF(12);
+            g_aboutCardRc = RectF(ax, ay, aw, ah);
+
+            SolidBrush brSh(Color(160, 0, 0, 0));
+            fill_round_rect(g, RectF(ax + SF(4), ay + SF(8), aw, ah), SF(16), brSh);
+
+            LinearGradientBrush abGrad(PointF(ax, ay), PointF(ax + aw, ay + ah),
+                                       Color(255, 18, 27, 43), Color(255, 13, 19, 31));
+            Pen penAb(Color(255, 56, 189, 248), 1.4f);
+            fill_round_rect(g, g_aboutCardRc, SF(14), abGrad);
+            draw_round_rect(g, g_aboutCardRc, SF(14), penAb);
+
+            /* Studio 5-bar waveform logo badge */
+            RectF lgRc(ax + SF(24), ay + SF(22), SF(48), SF(48));
+            LinearGradientBrush lgGrad(PointF(lgRc.X, lgRc.Y), PointF(lgRc.X + lgRc.Width, lgRc.Y + lgRc.Height),
+                                       Color(255, 16, 185, 129), Color(255, 2, 132, 199));
+            fill_round_rect(g, lgRc, SF(12), lgGrad);
+            const float bh[5] = { 0.27f, 0.50f, 0.70f, 0.47f, 0.25f };
+            SolidBrush brWhite(Color(255, 255, 255, 255));
+            for (int b = 0; b < 5; b++) {
+                REAL h = lgRc.Height * bh[b];
+                REAL bx = lgRc.X + SF(9.5f) + (REAL)b * SF(6.2f);
+                REAL by2 = lgRc.Y + (lgRc.Height - h) * 0.5f;
+                fill_round_rect(g, RectF(bx, by2, SF(3.8f), h), SF(1.9f), brWhite);
+            }
+
+            g.DrawString(L"AES67 虚拟声卡 Studio", -1, &fAbTitle, PointF(ax + SF(84), ay + SF(22)), &brTextMain);
+
+            wchar_t edTag[64];
+            _snwprintf(edTag, 64, L"%ls  ·  %ls", STUDIO_VER_WSTR,
+                       g_is_installed_ed ? L"官方正式安装版" : L"绿色免安装便携版");
+            g.DrawString(edTag, -1, &fSec, PointF(ax + SF(84), ay + SF(48)), &brAccentGreen);
+
+            draw_pill_btn(g, fBtn, CBTN_ABOUT_CLOSE,
+                          RectF(ax + aw - SF(54), ay + SF(18), SF(36), SF(30)),
+                          L"✕", Color(255, 24, 34, 52), Color(255, 190, 24, 60),
+                          Color(255, 48, 66, 94), Color(255, 226, 232, 240), 7.0f);
+
+            g.DrawString(L"一根网线直连全景声影院与录音棚 · 免装 DVS 与 Dante Controller 的无损网络声卡",
+                         -1, &fSmall, PointF(ax + SF(24), ay + SF(80)), &brTextMuted);
+
+            /* Structured Info Panel */
+            RectF infoRc(ax + SF(22), ay + SF(106), aw - SF(44), SF(192));
+            SolidBrush brInfo(Color(255, 11, 16, 26));
+            Pen penInfo(Color(255, 32, 46, 68), 1.0f);
+            fill_round_rect(g, infoRc, SF(10), brInfo);
+            draw_round_rect(g, infoRc, SF(10), penInfo);
+
+            const wchar_t *tsDesc = (shm && shm->ts_source == 2) ? L"IEEE 1588 网卡硅片硬件时间戳"
+                                  : ((shm && shm->ts_source == 1) ? L"NDIS 内核高精度时间戳" : L"高精度 QPC 硬件计时器");
+            wchar_t rowDrv[160], rowApi[160], rowPath[MAX_PATH + 32];
+            _snwprintf(rowDrv, 160, L"%ls  ·  时钟源: %ls",
+                       g_asio_registered ? L"✓ 64/32 位 ASIO 驱动已注册" : L"⚠ ASIO 驱动尚未注册", tsDesc);
+            int apiP = g_preview_mock ? 18670 : aes67_api_get_port(g_api_srv);
+            _snwprintf(rowApi, 160, L"http://127.0.0.1:%d/api/v1  (视界 MPV 原生前级音量直连)", apiP > 0 ? apiP : 18670);
+            _snwprintf(rowPath, MAX_PATH + 32, L"%ls", g_exe_dir[0] ? g_exe_dir : L".");
+
+            const wchar_t *keys[5] = { L"当前版本", L"安装目录", L"驱动与时钟", L"本机联动", L"开源许可" };
+            const wchar_t *vals[5] = {
+                L"v3.9.0 (Windows 64-bit Native · 全链路音质电源体检与防节流版)",
+                rowPath,
+                rowDrv,
+                rowApi,
+                L"MIT License · 免费开源 · 纯原生 C11/C++17 零第三方运行库依赖"
+            };
+
+            StringFormat valSf;
+            valSf.SetAlignment(StringAlignmentNear);
+            valSf.SetLineAlignment(StringAlignmentCenter);
+            valSf.SetTrimming(StringTrimmingEllipsisPath);
+            valSf.SetFormatFlags(StringFormatFlagsNoWrap);
+            Pen sepPen(Color(70, 36, 50, 74), 1.0f);
+
+            for (int r = 0; r < 5; r++) {
+                REAL ry = infoRc.Y + SF(6) + (REAL)r * SF(36);
+                if (r > 0) g.DrawLine(&sepPen, infoRc.X + SF(12), ry, infoRc.X + infoRc.Width - SF(12), ry);
+                g.DrawString(keys[r], -1, &fSmall, RectF(infoRc.X + SF(14), ry, SF(74), SF(34)), &valSf, &brAccentCyan);
+                g.DrawString(vals[r], -1, &fSmall,
+                             RectF(infoRc.X + SF(92), ry, infoRc.Width - SF(104), SF(34)),
+                             &valSf, (r == 2 && g_asio_registered) ? &brAccentGreen : &brTextMain);
+            }
+
+            /* Modal Footer Action Buttons (including safely tucked ASIO repair/unregister!) */
+            REAL fy = ay + ah - SF(50);
+            draw_pill_btn(g, fUI, CBTN_ABOUT_GITHUB,
+                          RectF(ax + SF(22), fy, SF(132), SF(32)),
+                          L"GitHub 开源主页", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
+                          Color(255, 56, 189, 248), Color(255, 186, 230, 253), 7.5f);
+
+            draw_pill_btn(g, fUI, CBTN_REG_ASIO,
+                          RectF(ax + SF(162), fy, SF(104), SF(32)),
+                          g_asio_registered ? L"修复注册驱动" : L"注册 ASIO 驱动",
+                          Color(255, 24, 34, 52), Color(255, 36, 51, 76),
+                          Color(255, 48, 66, 94), Color(255, 226, 232, 240), 7.5f);
+
+            if (g_asio_registered) {
+                draw_pill_btn(g, fUI, CBTN_UNREG_ASIO,
+                              RectF(ax + SF(274), fy, SF(84), SF(32)),
+                              L"注销驱动", Color(255, 24, 34, 52), Color(255, 88, 28, 42),
+                              Color(255, 48, 66, 94), Color(255, 180, 192, 210), 7.5f);
+            }
+
+            draw_pill_btn(g, fBtn, CBTN_ABOUT_CLOSE,
+                          RectF(ax + aw - SF(112), fy, SF(90), SF(32)),
+                          L"知道了", Color(255, 2, 132, 199), Color(255, 14, 165, 233),
+                          Color(255, 56, 189, 248), Color(255, 255, 255, 255), 7.5f);
+        }
     }
 
-    BitBlt(dstDC, 0, 0, clientW, clientH, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(bmp);
-    DeleteObject(memDC);
+    BitBlt(dstDC, 0, 0, clientW, clientH, g_backDC, 0, 0, SRCCOPY);
 }
 
 static void layout_edit_controls(void) {
@@ -1753,6 +2266,50 @@ static void create_controls(HWND hwnd) {
     g_edtDomain = make_pill_edit(hwnd, IDC_EDT_DOMAIN, L"0",           634, 216, 48,  28, ES_NUMBER | ES_CENTER);
     g_edtBuf    = make_pill_edit(hwnd, IDC_EDT_BUF,    L"240",         472, 254, 74,  28, ES_NUMBER | ES_CENTER);
     layout_edit_controls();
+    sync_edit_visibility();
+}
+
+static void toggle_pro_ui_mode(HWND hwnd) {
+    close_dropdown_overlay();
+    g_pro_mode = !g_pro_mode;
+    save_ui_pref();
+    sync_edit_visibility();
+
+    if (!IsZoomed(hwnd) && !IsIconic(hwnd)) {
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        int curCW = cr.right - cr.left;
+        if (curCW < 400) curCW = MulDiv(BASE_W, g_dpi, 96);
+        int newCH = (int)lroundf((float)curCW * ((float)cur_base_h() / (float)BASE_W));
+        RECT adj = { 0, 0, curCW, newCH };
+        AdjustWindowRect(&adj, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), FALSE);
+        SetWindowPos(hwnd, NULL, wr.left, wr.top,
+                     adj.right - adj.left, adj.bottom - adj.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        update_main_ui_scale(cr.right - cr.left, cr.bottom - cr.top);
+        layout_edit_controls();
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void open_about_modal(HWND hwnd, bool open) {
+    close_dropdown_overlay();
+    g_about_open = open;
+    sync_edit_visibility();
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void open_health_window(HWND hwnd) {
+    close_dropdown_overlay();
+    HICON hAppIco = LoadIconW(g_hInst, MAKEINTRESOURCEW(101));
+    sys_health_show_window(g_hInst, g_dpi, hwnd, hAppIco ? hAppIco : g_iconLocked,
+                           &g_healthRep, refresh_sys_health);
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void add_tray_icon(HWND hwnd) {
@@ -1770,16 +2327,22 @@ static void add_tray_icon(HWND hwnd) {
 
 static void show_tray_menu(HWND hwnd) {
     HMENU hMenu = CreatePopupMenu();
+    wchar_t abLbl[96];
+    _snwprintf(abLbl, 96, L"关于 AES67 虚拟声卡 Studio (%ls · %ls)",
+               STUDIO_VER_WSTR, g_is_installed_ed ? L"安装版" : L"便携版");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHOW, L"打开 Studio 主面板");
+    AppendMenuW(hMenu, MF_STRING | (g_pro_mode ? MF_CHECKED : 0), ID_TRAY_PRO_MODE, L"显示专业参数视图");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_TOGGLE,
                 aes67_engine_is_running(g_engine) ? L"停止 AES67 引擎" : L"启动 AES67 引擎");
     AppendMenuW(hMenu, MF_STRING | (g_cfg.master_mute ? MF_CHECKED : 0), ID_TRAY_MUTE, L"总输出静音 (Mute)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_DANTE, L"打开内置解码器路由矩阵 (免 DC)");
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_HEALTH, L"系统音频体检与一键调优");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_WEB,   L"打开解码器 Web 后台");
     AppendMenuW(hMenu, MF_STRING | (g_autorun_on ? MF_CHECKED : 0), ID_TRAY_AUTORUN, L"开机自动启动");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"彻底退出程序");
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_ABOUT, abLbl);
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT,  L"彻底退出程序");
 
     POINT pt;
     GetCursorPos(&pt);
@@ -1832,8 +2395,24 @@ static void handle_canvas_click(HWND hwnd, int id, RectF zoneRc) {
     case CBTN_DECODER_WEB:
         open_decoder_web_ui();
         break;
+    case CBTN_TOGGLE_PRO:
+        toggle_pro_ui_mode(hwnd);
+        return;
+    case CBTN_ABOUT:
+        open_about_modal(hwnd, true);
+        return;
+    case CBTN_ABOUT_CLOSE:
+        open_about_modal(hwnd, false);
+        return;
+    case CBTN_ABOUT_GITHUB:
+        ShellExecuteW(hwnd, L"open", L"https://github.com/sunweike/aes67-virtual-asio", NULL, NULL, SW_SHOWNORMAL);
+        return;
+    case CBTN_SYS_HEALTH:
+        open_health_window(hwnd);
+        return;
     case CBTN_REFRESH_NIC:
         refresh_nics();
+        refresh_sys_health();
         break;
     case CBTN_APPLY:
         apply_and_restart_engine(hwnd);
@@ -1967,9 +2546,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (g_cfg.auto_start_engine) {
             aes67_engine_start(g_engine, &g_cfg);
         }
+        refresh_sys_health();
         route_ui_trigger_bg_sync(true);
         update_tray_state();
-        SetTimer(hwnd, TIMER_UI_REFRESH, 45, NULL);
+        SetTimer(hwnd, TIMER_UI_REFRESH, 50, NULL);
         return 0;
     }
 
@@ -1978,7 +2558,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lParam;
-        RECT mr = {0, 0, MulDiv(680, g_dpi, 96), MulDiv(585, g_dpi, 96)};
+        int minH = g_pro_mode ? 585 : 410;
+        RECT mr = {0, 0, MulDiv(680, g_dpi, 96), MulDiv(minH, g_dpi, 96)};
         AdjustWindowRect(&mr, WS_OVERLAPPEDWINDOW, FALSE);
         mmi->ptMinTrackSize.x = mr.right - mr.left;
         mmi->ptMinTrackSize.y = mr.bottom - mr.top;
@@ -2069,8 +2650,34 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     }
                 }
             }
-            if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
-                InvalidateRect(hwnd, NULL, FALSE);
+            int visTier = compute_window_visibility_tier(hwnd);
+            if (visTier > 0) {
+                g_uiTimerTick++;
+                Aes67Shm *shm = aes67_engine_shm(g_engine);
+                bool metersActive = g_tour_active || (shm && shm->test_tone_channel >= 0);
+                if (!metersActive) {
+                    int nch = g_cfg.num_channels;
+                    if (nch > AES67VSC_MAX_CHANNELS) nch = AES67VSC_MAX_CHANNELS;
+                    for (int c = 0; c < nch; c++) {
+                        float rdb = shm ? shm->peak_db[c] : -120.0f;
+                        if (rdb > -61.0f || g_smoothDb[c] > -61.0f || g_peakHoldDb[c] > -59.5f) {
+                            metersActive = true;
+                            break;
+                        }
+                    }
+                }
+
+                bool needPaint = false;
+                if (visTier == 2) {
+                    /* Active foreground: 20 FPS when meters moving, 2.2 FPS (450ms) when silent */
+                    needPaint = metersActive ? true : ((g_uiTimerTick % 9) == 0);
+                } else {
+                    /* Background (partially visible behind another app): 5 FPS when moving, 1.2 FPS when silent */
+                    needPaint = metersActive ? ((g_uiTimerTick % 4) == 0) : ((g_uiTimerTick % 16) == 0);
+                }
+                if (needPaint) {
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
             }
         } else if (wParam == TIMER_AUTO_ROUTER) {
             KillTimer(hwnd, TIMER_AUTO_ROUTER);
@@ -2152,9 +2759,30 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         break;
 
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && g_about_open) {
+            open_about_modal(hwnd, false);
+            return 0;
+        }
+        break;
+
     case WM_LBUTTONDOWN: {
         REAL mx = (REAL)GET_X_LPARAM(lParam);
         REAL my = (REAL)GET_Y_LPARAM(lParam);
+
+        /* Handle modal About card clicks first */
+        if (g_about_open) {
+            for (size_t i = 0; i < g_hits.size(); i++) {
+                if (g_hits[i].rc.Contains(mx, my)) {
+                    handle_canvas_click(hwnd, g_hits[i].id, g_hits[i].rc);
+                    return 0;
+                }
+            }
+            if (!g_aboutCardRc.Contains(mx, my)) {
+                open_about_modal(hwnd, false);
+            }
+            return 0;
+        }
 
         /* Handle open dropdown menu click first */
         if (g_openDropId != CWID_NONE) {
@@ -2169,12 +2797,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
 
-        /* Focus borderless edit if user clicked anywhere inside its rounded pill */
-        for (size_t i = 0; i < g_editPills.size(); i++) {
-            if (g_editPills[i].pillRc.Contains(mx, my)) {
-                SetFocus(g_editPills[i].hwnd);
-                InvalidateRect(hwnd, NULL, FALSE);
-                return 0;
+        /* Focus borderless edit if user clicked anywhere inside its rounded pill (Pro Mode only) */
+        if (g_pro_mode) {
+            for (size_t i = 0; i < g_editPills.size(); i++) {
+                if (g_editPills[i].pillRc.Contains(mx, my)) {
+                    SetFocus(g_editPills[i].hwnd);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
             }
         }
 
@@ -2264,6 +2894,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         } else if (id == ID_TRAY_AUTORUN) {
             set_autorun_enabled(!g_autorun_on);
             InvalidateRect(hwnd, NULL, FALSE);
+        } else if (id == ID_TRAY_PRO_MODE) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            toggle_pro_ui_mode(hwnd);
+        } else if (id == ID_TRAY_HEALTH) {
+            open_health_window(hwnd);
+        } else if (id == ID_TRAY_ABOUT) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            open_about_modal(hwnd, true);
         } else if (id == ID_TRAY_EXIT) {
             DestroyWindow(hwnd);
         }
@@ -2299,6 +2939,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             g_volSavePending = false;
         }
         route_ui_shutdown();
+        sys_health_shutdown_window();
         if (g_trayAdded) {
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             g_trayAdded = false;
@@ -2316,6 +2957,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
 
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--apply-sysopt")) {
+        int rc = sys_health_apply_elevated_worker(lpCmdLine);
+        WSACleanup();
+        return rc;
+    }
 
     if (lpCmdLine && (wcsstr(lpCmdLine, L"--route-bind") || wcsstr(lpCmdLine, L"--route-semantic") ||
                       wcsstr(lpCmdLine, L"--route-restore") || wcsstr(lpCmdLine, L"--set-hw-lat"))) {
@@ -2361,14 +3008,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
 
     g_msgShow = RegisterWindowMessageW(AES67VSC_SHOW_MSG_NAME);
 
-    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Local\\AES67VSC_APP_MUTEX_V1");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!lpCmdLine || !wcsstr(lpCmdLine, L"--minimized")) {
-            PostMessageW(HWND_BROADCAST, g_msgShow, 0, 0);
+    HANDLE hMutex = NULL;
+    if (!lpCmdLine || !wcsstr(lpCmdLine, L"--dump-ui-previews")) {
+        hMutex = CreateMutexW(NULL, TRUE, L"Local\\AES67VSC_APP_MUTEX_V1");
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (!lpCmdLine || !wcsstr(lpCmdLine, L"--minimized")) {
+                PostMessageW(HWND_BROADCAST, g_msgShow, 0, 0);
+            }
+            if (hMutex) CloseHandle(hMutex);
+            WSACleanup();
+            return 0;
         }
-        if (hMutex) CloseHandle(hMutex);
-        WSACleanup();
-        return 0;
     }
 
     GdiplusStartupInput gsi;
@@ -2389,9 +3039,98 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
         g_peakHoldTick[c] = 0;
     }
 
+    detect_install_edition_and_ui_pref();
     aes67_config_load(&g_cfg);
     g_asio_registered = check_asio_registered();
     g_autorun_on = check_autorun_enabled();
+
+    /* Lossless offscreen PNG UI preview dumper for automated pixel audit (zero desktop interruption) */
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--dump-ui-previews")) {
+        auto saveBmpPng = [](HBITMAP hbmp, const wchar_t *outPath) {
+            Bitmap b(hbmp, NULL);
+            UINT num = 0, sz = 0;
+            GetImageEncodersSize(&num, &sz);
+            if (sz == 0) return;
+            std::vector<uint8_t> buf(sz);
+            ImageCodecInfo *pInfo = (ImageCodecInfo *)buf.data();
+            GetImageEncoders(num, sz, pInfo);
+            for (UINT i = 0; i < num; i++) {
+                if (wcscmp(pInfo[i].MimeType, L"image/png") == 0) {
+                    b.Save(outPath, &pInfo[i].Clsid, NULL);
+                    break;
+                }
+            }
+        };
+        g_is_installed_ed = true;
+        g_preview_mock = true;
+        wcscpy(g_exe_dir, L"C:\\Program Files\\AES67 Virtual Soundcard Studio");
+        refresh_nics();
+        g_sel_vol_max = match_vol_max_index(g_cfg.max_vol_db);
+
+        /* Create hidden owner window ONLY for Pro-mode child EDIT pill layout check */
+        WNDCLASSW pwc = {};
+        pwc.lpfnWndProc = DefWindowProcW;
+        pwc.hInstance = hInst;
+        pwc.lpszClassName = L"AES67PreviewScratch";
+        RegisterClassW(&pwc);
+        HWND hScratch = CreateWindowW(pwc.lpszClassName, L"", WS_POPUP, 0, 0, 940, 816, NULL, NULL, hInst, NULL);
+        g_curEditFontH = -S(13);
+        g_fontEdit = CreateFontW(g_curEditFontH, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+        create_controls(hScratch);
+        sync_controls_from_cfg();
+
+        HDC sdc = GetDC(NULL);
+        refresh_sys_health();
+        auto dumpState = [&](bool pro, bool about, const wchar_t *fn) {
+            g_pro_mode = pro;
+            g_about_open = about;
+            int w = MulDiv(BASE_W, g_dpi, 96);
+            int h = MulDiv(cur_base_h(), g_dpi, 96);
+            update_main_ui_scale(w, h);
+            sync_edit_visibility();
+            layout_edit_controls();
+            HDC mdc = CreateCompatibleDC(sdc);
+            HBITMAP hbm = CreateCompatibleBitmap(sdc, w, h);
+            HGDIOBJ old = SelectObject(mdc, hbm);
+            render_studio_ui(mdc, w, h);
+            SelectObject(mdc, old);
+            saveBmpPng(hbm, fn);
+            DeleteObject(hbm);
+            DeleteDC(mdc);
+        };
+        dumpState(false, false, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_simple.png");
+        dumpState(false, true,  L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_about.png");
+        dumpState(true,  false, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_pro.png");
+
+        auto dumpHealthTab = [&](int tab, const wchar_t *fn) {
+            s_hTab = tab;
+            s_hScrollY = 0.0f;
+            int hw = MulDiv(HEALTH_BASE_W, g_dpi, 96);
+            int hh = MulDiv(HEALTH_BASE_H, g_dpi, 96);
+            HDC mdc = CreateCompatibleDC(sdc);
+            HBITMAP hbm = CreateCompatibleBitmap(sdc, hw, hh);
+            HGDIOBJ old = SelectObject(mdc, hbm);
+            sys_health_render_window(mdc, hw, hh, &g_healthRep);
+            SelectObject(mdc, old);
+            saveBmpPng(hbm, fn);
+            DeleteObject(hbm);
+            DeleteDC(mdc);
+        };
+        dumpHealthTab(1, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_health_power.png");
+        dumpHealthTab(2, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_health_nic.png");
+        dumpHealthTab(3, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_health_clock.png");
+        sh_destroy_backbuffer();
+
+        ReleaseDC(NULL, sdc);
+        DestroyWindow(hScratch);
+        if (g_fontEdit) DeleteObject(g_fontEdit);
+        destroy_main_backbuffer();
+        destroy_ui_fonts();
+        GdiplusShutdown(g_gdiplusToken);
+        WSACleanup();
+        return 0;
+    }
+
     g_engine = aes67_engine_create();
     if (!g_engine) {
         MessageBoxW(NULL, L"无法初始化共享内存引擎。", L"AES67 虚拟声卡", MB_ICONERROR);
@@ -2420,11 +3159,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     wc.hIcon = hAppIco ? hAppIco : (g_iconLocked ? g_iconLocked : LoadIconW(NULL, IDI_APPLICATION));
     RegisterClassW(&wc);
 
-    RECT wr = {0, 0, MulDiv(BASE_W, g_dpi, 96), MulDiv(BASE_H, g_dpi, 96)};
+    RECT wr = {0, 0, MulDiv(BASE_W, g_dpi, 96), MulDiv(cur_base_h(), g_dpi, 96)};
     DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     AdjustWindowRect(&wr, style, FALSE);
 
-    g_hwnd = CreateWindowW(wc.lpszClassName, L"AES67 虚拟声卡 Studio",
+    wchar_t winTitle[96];
+    _snwprintf(winTitle, 96, L"AES67 虚拟声卡 Studio %ls", STUDIO_VER_WSTR);
+    g_hwnd = CreateWindowW(wc.lpszClassName, winTitle,
                            style, CW_USEDEFAULT, CW_USEDEFAULT,
                            wr.right - wr.left, wr.bottom - wr.top,
                            NULL, NULL, hInst, NULL);
@@ -2448,6 +3189,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     if (g_iconLocked) DestroyIcon(g_iconLocked);
     if (g_iconWait)   DestroyIcon(g_iconWait);
     if (g_iconIdle)   DestroyIcon(g_iconIdle);
+    destroy_main_backbuffer();
+    destroy_ui_fonts();
     GdiplusShutdown(g_gdiplusToken);
     if (hMutex) CloseHandle(hMutex);
     WSACleanup();

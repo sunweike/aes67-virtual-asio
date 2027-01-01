@@ -12,6 +12,7 @@ extern "C" {
 typedef struct Aes67NicInfo {
     char     friendly_name[64];   /* UTF-8 */
     char     description[128];    /* UTF-8 */
+    char     adapter_guid[64];    /* "{GUID}" NetCfgInstanceId on Windows */
     char     ipv4[32];
     uint8_t  mac[6];
     uint32_t if_index;

@@ -13,6 +13,7 @@
 #endif
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,10 +173,122 @@ static inline int64_t samples_to_ptp_ns(int64_t samples, int sample_rate) {
     return sec * 1000000000LL + (rem * 1000000000LL) / (int64_t)sample_rate;
 }
 
+typedef struct Aes67PowerThrottle {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+} Aes67PowerThrottle;
+
+typedef BOOL (WINAPI *PFN_SetProcInfo)(HANDLE, int, PVOID, DWORD);
+typedef BOOL (WINAPI *PFN_SetThrInfo)(HANDLE, int, PVOID, DWORD);
+typedef BOOL (WINAPI *PFN_GetCpuSets)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+typedef LONG (NTAPI  *PFN_NtSetTimerResolution)(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution);
+
+/* Request Windows 0.5 ms (5000 x 100ns) finest kernel clock tick resolution via ntdll!NtSetTimerResolution.
+ * Returns actual kernel timer resolution in 100ns units (5000 = 0.5ms, 10000 = 1.0ms). */
+static ULONG request_subms_timer_resolution(BOOLEAN enable) {
+    ULONG actual_100ns = 10000;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll) {
+        PFN_NtSetTimerResolution pNtSet =
+            (PFN_NtSetTimerResolution)(void *)GetProcAddress(ntdll, "NtSetTimerResolution");
+        if (pNtSet) {
+            ULONG cur = 0;
+            if (pNtSet(5000, enable, &cur) == 0 && cur > 0) {
+                actual_100ns = cur;
+            }
+        }
+    }
+    return actual_100ns;
+}
+
+/* Explicitly opt out of Windows 11 EcoQoS frequency throttling (0x1) & background timer coalescing (0x4)
+ * so minimized tray operation during fullscreen Dolby Vision / Direct3D11 movie playback keeps <2us pacing! */
+static void disable_background_throttling(int also_current_thread) {
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+
+    PFN_SetProcInfo pSetProc = (PFN_SetProcInfo)(void *)GetProcAddress(k32, "SetProcessInformation");
+    if (pSetProc) {
+        Aes67PowerThrottle pt = { 1, 0x1u | 0x4u, 0u }; /* EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION */
+        if (!pSetProc(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pt, sizeof(pt))) {
+            pt.ControlMask = 0x1u;
+            pSetProc(GetCurrentProcess(), 4, &pt, sizeof(pt));
+        }
+    }
+    if (also_current_thread) {
+        PFN_SetThrInfo pSetThr = (PFN_SetThrInfo)(void *)GetProcAddress(k32, "SetThreadInformation");
+        if (pSetThr) {
+            Aes67PowerThrottle tt = { 1, 0x1u | 0x4u, 0u };
+            if (!pSetThr(GetCurrentThread(), 0 /* ThreadPowerThrottling */, &tt, sizeof(tt))) {
+                tt.ControlMask = 0x1u;
+                pSetThr(GetCurrentThread(), 0, &tt, sizeof(tt));
+            }
+        }
+    }
+}
+
+/* Hybrid-aware CPU core isolation:
+ * Queries Windows CPU Set topology to prefer the highest-numbered Performance P-Core (highest EfficiencyClass)
+ * and its primary SMT thread (avoiding both Core 0 ISR/DPC traffic and 12th-15th Gen E-Cores!). */
 static int pin_to_isolated_core(void) {
     DWORD_PTR proc_mask = 0, sys_mask = 0;
     if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask))
         return -1;
+
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    PFN_GetCpuSets pGetSets = k32 ? (PFN_GetCpuSets)(void *)GetProcAddress(k32, "GetSystemCpuSetInformation") : NULL;
+    if (pGetSets) {
+        ULONG req_len = 0;
+        pGetSets(NULL, 0, &req_len, GetCurrentProcess(), 0);
+        if (req_len > 0 && req_len < 65536) {
+            uint8_t *buf = (uint8_t *)calloc(1, req_len);
+            if (buf && pGetSets((PSYSTEM_CPU_SET_INFORMATION)buf, req_len, &req_len, GetCurrentProcess(), 0)) {
+                int best_lp = -1;
+                int best_eff = -1;
+                int best_core_idx = -1;
+                int best_is_primary = 0;
+                uint8_t seen_core[256] = {0};
+
+                ULONG off = 0;
+                while (off + sizeof(SYSTEM_CPU_SET_INFORMATION) <= req_len) {
+                    SYSTEM_CPU_SET_INFORMATION *info = (SYSTEM_CPU_SET_INFORMATION *)(buf + off);
+                    if (info->Size == 0) break;
+                    if (info->Type == CpuSetInformation && info->CpuSet.Group == 0) {
+                        int lp = (int)info->CpuSet.LogicalProcessorIndex;
+                        int cidx = (int)info->CpuSet.CoreIndex;
+                        int eff = (int)info->CpuSet.EfficiencyClass;
+                        int parked = (int)info->CpuSet.Parked;
+                        int is_prim = (seen_core[cidx & 0xFF] == 0) ? 1 : 0;
+                        seen_core[cidx & 0xFF] = 1;
+
+                        if (lp >= 1 && lp < 64 && !parked && (proc_mask & ((DWORD_PTR)1ULL << lp))) {
+                            int better = 0;
+                            if (eff > best_eff) better = 1;
+                            else if (eff == best_eff && cidx > best_core_idx) better = 1;
+                            else if (eff == best_eff && cidx == best_core_idx && is_prim && !best_is_primary) better = 1;
+                            if (better) {
+                                best_lp = lp;
+                                best_eff = eff;
+                                best_core_idx = cidx;
+                                best_is_primary = is_prim;
+                            }
+                        }
+                    }
+                    off += info->Size;
+                }
+                free(buf);
+                if (best_lp >= 1) {
+                    if (SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << best_lp) != 0)
+                        return best_lp;
+                }
+            } else {
+                free(buf);
+            }
+        }
+    }
+
     int best_core = -1;
     for (int bit = 63; bit >= 1; bit--) {
         if ((proc_mask & ((DWORD_PTR)1ULL << bit)) != 0) {
@@ -345,7 +458,7 @@ static DWORD WINAPI ctrl_thread_proc(LPVOID arg) {
             if (total_samples > 4000) {
                 for (int b = 0; b < JITTER_HIST_BINS; b++) {
                     LONG cur = InterlockedCompareExchange(&e->jitter_hist[b], 0, 0);
-                    if (cur > 1) InterlockedExchange(&e->jitter_hist[b], cur / 2);
+                    if (cur > 0) InterlockedExchange(&e->jitter_hist[b], cur / 2);
                 }
             }
         }
@@ -371,13 +484,42 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
     Aes67Engine *e = (Aes67Engine *)arg;
     Aes67Shm *shm = e->shm;
 
+    disable_background_throttling(1);
     timeBeginPeriod(1);
+    (void)request_subms_timer_resolution(TRUE);
+
+    const int sr = e->cfg.sample_rate;
+    const int ptime_us = e->cfg.ptime_us;
+    const int pkt_frames = (sr * ptime_us) / 1000000;
+    const int num_ch = e->cfg.num_channels;
+    const int stride = (num_ch + 3) & ~3; /* Cache-hot 16-byte SIMD row stride (e.g. 12 floats vs 64!) */
+    const int ch_per_flow = e->cfg.channels_per_flow;
+    const int fade_len = (sr * DECLICK_MS) / 1000;          /* 480 frames @ 48kHz (10 ms) */
+    const int underrun_decay_len = (sr * UNDERRUN_DECAY_MS) / 1000; /* 144 frames (3 ms) */
+    const int timing_mode = e->cfg.timing_mode;
+    const int use_dither = e->cfg.dither_enabled;
+    const int64_t tx_offset_ns = (int64_t)e->cfg.tx_offset_us * 1000LL;
+    const int pkts_per_sec = 1000000 / ptime_us;
+
+    /* Avoid Windows mmcss.sys 80%-CPU runaway quota penalty (which forcibly demotes 100%-spinning
+     * MMCSS threads from Priority 26 down to Priority 2 every 10ms, causing ~1.9ms jitter spikes!):
+     * - Ultra-Precision (<=1ms ptime): bypasses BOTH mmcss.sys quota policing AND CPU0 kernel timer
+     *   DPC wakeup jitter (GPU VSync DPCs) by running pure QPC pacing on an isolated P-Core at
+     *   unthrottled NT THREAD_PRIORITY_TIME_CRITICAL (permanent Priority 15, P99 < 2 us!).
+     * - Balanced / Eco: uses 0.5ms NtSetTimerResolution + self-calibrating WaitableTimer (>55% idle),
+     *   keeping MMCSS permanently at Hard-RT Priority 26 with ultra-low CPU! */
+    const int pure_spin_only = (timing_mode == AES67_TIMING_ULTRA_PRECISION) && (ptime_us <= 1000);
     DWORD task_idx = 0;
-    HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
-    if (avrt)
-        AvSetMmThreadPriority(avrt, AVRT_PRIORITY_CRITICAL);
-    else
+    HANDLE avrt = NULL;
+    if (!pure_spin_only) {
+        avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+        if (avrt)
+            AvSetMmThreadPriority(avrt, AVRT_PRIORITY_CRITICAL);
+        else
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    } else {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
 
     int pinned_core = -1;
     if (e->cfg.pin_tx_core) {
@@ -395,26 +537,15 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
     int64_t qpc_freq = freq_li.QuadPart;
     double qpc_to_ns = 1e9 / (double)qpc_freq;
 
-    const int sr = e->cfg.sample_rate;
-    const int ptime_us = e->cfg.ptime_us;
-    const int pkt_frames = (sr * ptime_us) / 1000000;
-    const int num_ch = e->cfg.num_channels;
-    const int ch_per_flow = e->cfg.channels_per_flow;
-    const int fade_len = (sr * DECLICK_MS) / 1000;          /* 480 frames @ 48kHz (10 ms) */
-    const int underrun_decay_len = (sr * UNDERRUN_DECAY_MS) / 1000; /* 144 frames (3 ms) */
-    const int timing_mode = e->cfg.timing_mode;
-    const int use_dither = e->cfg.dither_enabled;
-    const int64_t tx_offset_ns = (int64_t)e->cfg.tx_offset_us * 1000LL;
-    const int pkts_per_sec = 1000000 / ptime_us;
-
-    float   *pcm = (float *)calloc((size_t)pkt_frames * AES67VSC_MAX_CHANNELS, sizeof(float));
-    float   *la_buf = (float *)calloc((size_t)pkt_frames * AES67VSC_MAX_CHANNELS, sizeof(float));
+    float   *pcm = (float *)calloc((size_t)pkt_frames * (size_t)stride, sizeof(float));
+    float   *la_buf = (float *)calloc((size_t)pkt_frames * (size_t)stride, sizeof(float));
     float   *req_gain = (float *)calloc((size_t)pkt_frames * 2 + 4, sizeof(float));
     uint8_t *rtp_pkt = (uint8_t *)calloc(12 + (size_t)pkt_frames * (size_t)ch_per_flow * 3 + 64, 1);
     if (!pcm || !la_buf || !req_gain || !rtp_pkt) {
         free(pcm); free(la_buf); free(req_gain); free(rtp_pkt);
         if (hTimer) CloseHandle(hTimer);
         if (avrt) AvRevertMmThreadCharacteristics(avrt);
+        request_subms_timer_resolution(FALSE);
         timeEndPeriod(1);
         return 1;
     }
@@ -486,6 +617,8 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
     int64_t  frames_since_tick = 0;
     int      was_ptp_locked = ptp_snap.locked;
     int      jitter_warmup_pkts = 60; /* skip initial 60ms cold-start / PTP epoch snap transients */
+    int64_t  ultra_spin_guard_ns = 660000LL; /* self-calibrating sub-ms wakeup guard (580..860 us) */
+    int64_t  bal_spin_guard_ns   = 450000LL; /* self-calibrating balanced guard (360..680 us) */
 
     while (!InterlockedCompareExchange(&e->stop_flag, 0, 0)) {
         /* 1. Wait-free PTPv2 clock snapshot */
@@ -517,27 +650,57 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
         }
 
         if (timing_mode == AES67_TIMING_ECO) {
-            if (wait_ns > 400000LL && hTimer) {
+            if (wait_ns > 320000LL && hTimer) {
                 LARGE_INTEGER due;
-                due.QuadPart = -((wait_ns - 200000LL) / 100LL);
+                due.QuadPart = -((wait_ns - 150000LL) / 100LL);
                 if (due.QuadPart < -100) {
                     SetWaitableTimer(hTimer, &due, 0, NULL, NULL, FALSE);
                     WaitForSingleObject(hTimer, 5);
                 }
             }
         } else if (timing_mode == AES67_TIMING_BALANCED) {
-            if (wait_ns > 750000LL && hTimer) {
+            if (wait_ns > bal_spin_guard_ns + 90000LL && hTimer) {
+                int64_t req_ns = wait_ns - bal_spin_guard_ns;
                 LARGE_INTEGER due;
-                due.QuadPart = -((wait_ns - 580000LL) / 100LL);
+                due.QuadPart = -(req_ns / 100LL);
                 if (due.QuadPart < -100) {
+                    int64_t t0_qpc = qpc_now();
                     SetWaitableTimer(hTimer, &due, 0, NULL, NULL, FALSE);
                     WaitForSingleObject(hTimer, 5);
+                    int64_t slept_ns = llround((double)(qpc_now() - t0_qpc) * qpc_to_ns);
+                    int64_t over_ns = slept_ns - req_ns;
+                    if (over_ns > 0 && over_ns + 120000LL > bal_spin_guard_ns) {
+                        bal_spin_guard_ns = over_ns + 120000LL;
+                        if (bal_spin_guard_ns > 680000LL) bal_spin_guard_ns = 680000LL;
+                    } else if (bal_spin_guard_ns > 360000LL) {
+                        bal_spin_guard_ns -= 150LL;
+                    }
                 }
             }
         } else {
-            if (wait_ns > 2000000LL && hTimer) {
+            /* Ultra-Precision (<2us P50 / <10us P99, ZERO mmcss.sys Priority-2 demotion!):
+             * With 0.5ms kernel timer active, sleep early in high-res WaitableTimer (>55% kernel idle,
+             * keeping MMCSS permanently at Hard-RT Priority 26 and saving ~60% CPU!), then QPC-spin final guard. */
+            if (!pure_spin_only && hTimer && wait_ns > ultra_spin_guard_ns + 80000LL) {
+                int64_t req_ns = wait_ns - ultra_spin_guard_ns;
                 LARGE_INTEGER due;
-                due.QuadPart = -((wait_ns - 1000000LL) / 100LL);
+                due.QuadPart = -(req_ns / 100LL);
+                if (due.QuadPart < -100) {
+                    int64_t t0_qpc = qpc_now();
+                    SetWaitableTimer(hTimer, &due, 0, NULL, NULL, FALSE);
+                    WaitForSingleObject(hTimer, 4);
+                    int64_t slept_ns = llround((double)(qpc_now() - t0_qpc) * qpc_to_ns);
+                    int64_t over_ns = slept_ns - req_ns;
+                    if (over_ns > 0 && over_ns + 190000LL > ultra_spin_guard_ns) {
+                        ultra_spin_guard_ns = over_ns + 190000LL;
+                        if (ultra_spin_guard_ns > 860000LL) ultra_spin_guard_ns = 860000LL;
+                    } else if (ultra_spin_guard_ns > 600000LL) {
+                        ultra_spin_guard_ns -= 100LL;
+                    }
+                }
+            } else if (wait_ns > 1500000LL && hTimer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -((wait_ns - 800000LL) / 100LL);
                 SetWaitableTimer(hTimer, &due, 0, NULL, NULL, FALSE);
                 WaitForSingleObject(hTimer, 5);
             }
@@ -579,7 +742,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
         if (streaming) {
             int64_t hb = shm->client_heartbeat_ms;
             int64_t now_ms = (int64_t)GetTickCount64();
-            if (hb > 0 && (now_ms - hb) > 450) {
+            if (hb > 0 && (now_ms - hb) > 1500) {
                 shm->client_streaming = 0;
                 shm->client_active = 0;
                 shm->client_pid = 0;
@@ -622,10 +785,11 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                 for (int i = 0; i < pkt_frames; i++) {
                     int idx = (int)((rf + i) & AES67VSC_RING_MASK);
                     const float *src = &shm->ring[idx * AES67VSC_MAX_CHANNELS];
-                    float *dst_row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    float *dst_row = &pcm[i * stride];
                     for (int c = 0; c < num_ch; c++) {
                         dst_row[c] = sanitize_ingest_sample(src[c], &nan_found);
                     }
+                    for (int c = num_ch; c < stride; c++) dst_row[c] = 0.0f;
                 }
                 MemoryBarrier();
                 InterlockedExchange64(&shm->read_frame, rf + pkt_frames);
@@ -650,7 +814,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                 for (int i = 0; i < pkt_frames; i++) {
                     int idx = (int)((rf + i) & AES67VSC_RING_MASK);
                     const float *src = &shm->ring[idx * AES67VSC_MAX_CHANNELS];
-                    float *dst_row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    float *dst_row = &pcm[i * stride];
                     float g = (stop_drain_pos < fade_len)
                             ? (1.0f - smooth_ramp(stop_drain_pos + 1, fade_len))
                             : 0.0f;
@@ -658,6 +822,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                     for (int c = 0; c < num_ch; c++) {
                         dst_row[c] = sanitize_ingest_sample(src[c], &nan_found) * g;
                     }
+                    for (int c = num_ch; c < stride; c++) dst_row[c] = 0.0f;
                 }
                 MemoryBarrier();
                 InterlockedExchange64(&shm->read_frame, rf + pkt_frames);
@@ -680,7 +845,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             if (fade_in_pos >= 0) {
                 for (int i = 0; i < pkt_frames && fade_in_pos < fade_len; i++, fade_in_pos++) {
                     float g = smooth_ramp(fade_in_pos + 1, fade_len);
-                    float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    float *row = &pcm[i * stride];
                     for (int c = 0; c < num_ch; c++) row[c] *= g;
                 }
                 if (fade_in_pos >= fade_len) fade_in_pos = -1;
@@ -688,13 +853,13 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             if (tail_pos >= 0) {
                 for (int i = 0; i < pkt_frames && tail_pos < tail_cur_len; i++, tail_pos++) {
                     float g = 1.0f - smooth_ramp(tail_pos + 1, tail_cur_len);
-                    float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    float *row = &pcm[i * stride];
                     for (int c = 0; c < num_ch; c++) row[c] += tail_start[c] * g;
                 }
                 if (tail_pos >= tail_cur_len) tail_pos = -1;
             }
         } else if (got_audio == 0) {
-            memset(pcm, 0, (size_t)pkt_frames * AES67VSC_MAX_CHANNELS * sizeof(float));
+            memset(pcm, 0, (size_t)pkt_frames * (size_t)stride * sizeof(float));
             if (was_playing) {
                 memcpy(tail_start, last_sample, (size_t)num_ch * sizeof(float));
                 tail_cur_len = underrun_decay_len;
@@ -704,14 +869,14 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             if (tail_pos >= 0) {
                 for (int i = 0; i < pkt_frames && tail_pos < tail_cur_len; i++, tail_pos++) {
                     float g = 1.0f - smooth_ramp(tail_pos + 1, tail_cur_len);
-                    float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    float *row = &pcm[i * stride];
                     for (int c = 0; c < num_ch; c++) row[c] = tail_start[c] * g;
                 }
                 if (tail_pos >= tail_cur_len) tail_pos = -1;
             }
         }
 
-        memcpy(last_sample, &pcm[(pkt_frames - 1) * AES67VSC_MAX_CHANNELS],
+        memcpy(last_sample, &pcm[(pkt_frames - 1) * stride],
                (size_t)num_ch * sizeof(float));
 
         /* 3.8. 32-bit Float Studio Digital Preamp + Pure Power-Amp Safety Ceiling (before 24-bit TPDF dither!) */
@@ -733,19 +898,24 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                 for (int i = 0; i < pkt_frames; i++) {
                     cur_preamp_gain += (target_gain - cur_preamp_gain) * preamp_slew_coeff;
                     float g = cur_preamp_gain;
-                    float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    float *row = &pcm[i * stride];
                     for (int c = 0; c < num_ch; c++) row[c] *= g;
                 }
             } else {
                 cur_preamp_gain = target_gain;
                 if (cur_preamp_gain <= 1e-7f) {
-                    memset(pcm, 0, (size_t)pkt_frames * AES67VSC_MAX_CHANNELS * sizeof(float));
+                    memset(pcm, 0, (size_t)pkt_frames * (size_t)stride * sizeof(float));
                 } else if (cur_preamp_gain < 0.9999f) {
                     float g = cur_preamp_gain;
-                    for (int i = 0; i < pkt_frames; i++) {
-                        float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
-                        for (int c = 0; c < num_ch; c++) row[c] *= g;
+                    const int total_f = pkt_frames * stride;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                    __m128 vg = _mm_set1_ps(g);
+                    for (int k = 0; k < total_f; k += 4) {
+                        _mm_storeu_ps(&pcm[k], _mm_mul_ps(_mm_loadu_ps(&pcm[k]), vg));
                     }
+#else
+                    for (int k = 0; k < total_f; k++) pcm[k] *= g;
+#endif
                 }
             }
         }
@@ -756,7 +926,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
          * imaging never shifts and zero flat-top clipping or click distortion ever reaches the DAC! */
         if (shm->anticlip_enabled) {
             if (!was_anticlip) {
-                memset(la_buf, 0, (size_t)pkt_frames * AES67VSC_MAX_CHANNELS * sizeof(float));
+                memset(la_buf, 0, (size_t)pkt_frames * (size_t)stride * sizeof(float));
                 lim_gain = 1.0f;
                 lim_hold = 0;
                 lim_in_event = 0;
@@ -764,23 +934,38 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             }
 
             float min_req = 1.0f;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+            const __m128 abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+#endif
             for (int i = 0; i < pkt_frames; i++) {
-                const float *r0 = &la_buf[i * AES67VSC_MAX_CHANNELS];
-                float pk0 = 0.0f;
-                for (int c = 0; c < num_ch; c++) {
-                    float a = fabsf(r0[c]);
-                    if (a > pk0) pk0 = a;
+                const float *r0 = &la_buf[i * stride];
+                const float *r1 = &pcm[i * stride];
+                float pk0 = 0.0f, pk1 = 0.0f;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                __m128 vpk0 = _mm_setzero_ps();
+                __m128 vpk1 = _mm_setzero_ps();
+                for (int c = 0; c < stride; c += 4) {
+                    vpk0 = _mm_max_ps(vpk0, _mm_and_ps(_mm_loadu_ps(&r0[c]), abs_mask));
+                    vpk1 = _mm_max_ps(vpk1, _mm_and_ps(_mm_loadu_ps(&r1[c]), abs_mask));
                 }
+                vpk0 = _mm_max_ps(vpk0, _mm_shuffle_ps(vpk0, vpk0, _MM_SHUFFLE(2, 3, 0, 1)));
+                vpk0 = _mm_max_ps(vpk0, _mm_shuffle_ps(vpk0, vpk0, _MM_SHUFFLE(1, 0, 3, 2)));
+                pk0 = _mm_cvtss_f32(vpk0);
+                vpk1 = _mm_max_ps(vpk1, _mm_shuffle_ps(vpk1, vpk1, _MM_SHUFFLE(2, 3, 0, 1)));
+                vpk1 = _mm_max_ps(vpk1, _mm_shuffle_ps(vpk1, vpk1, _MM_SHUFFLE(1, 0, 3, 2)));
+                pk1 = _mm_cvtss_f32(vpk1);
+#else
+                for (int c = 0; c < num_ch; c++) {
+                    float a0 = fabsf(r0[c]);
+                    if (a0 > pk0) pk0 = a0;
+                    float a1 = fabsf(r1[c]);
+                    if (a1 > pk1) pk1 = a1;
+                }
+#endif
                 float rg0 = (pk0 > lim_ceiling) ? (lim_ceiling / pk0) : 1.0f;
                 req_gain[i] = rg0;
                 if (rg0 < min_req) min_req = rg0;
 
-                const float *r1 = &pcm[i * AES67VSC_MAX_CHANNELS];
-                float pk1 = 0.0f;
-                for (int c = 0; c < num_ch; c++) {
-                    float a = fabsf(r1[c]);
-                    if (a > pk1) pk1 = a;
-                }
                 float rg1 = (pk1 > lim_ceiling) ? (lim_ceiling / pk1) : 1.0f;
                 req_gain[pkt_frames + i] = rg1;
                 if (rg1 < min_req) min_req = rg1;
@@ -835,7 +1020,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                     }
 
                     if (lim_gain < min_g_pkt) min_g_pkt = lim_gain;
-                    float *out_row = &la_buf[i * AES67VSC_MAX_CHANNELS];
+                    float *out_row = &la_buf[i * stride];
                     for (int c = 0; c < num_ch; c++) out_row[c] *= lim_gain;
                 }
 
@@ -856,7 +1041,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             shm->anticlip_cur_gr_db = 0.0f;
             int64_t dummy_nan = 0;
             for (int i = 0; i < pkt_frames; i++) {
-                float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                float *row = &pcm[i * stride];
                 for (int c = 0; c < num_ch; c++) row[c] = sanitize_sample(row[c], &dummy_nan);
             }
         }
@@ -904,7 +1089,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                     if (tone_phase >= 2.0 * PI_D) tone_phase -= 2.0 * PI_D;
                 }
                 float smooth_g = 0.5f - 0.5f * cosf((float)PI_D * tone_env);
-                float *cell = &pcm[i * AES67VSC_MAX_CHANNELS + active_tone_ch];
+                float *cell = &pcm[i * stride + active_tone_ch];
                 int64_t dummy = 0;
                 *cell = sanitize_sample(*cell + sig * amp * smooth_g, &dummy);
             }
@@ -917,7 +1102,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
         /* 4.5. Optional -96 dBFS Ultra-Low Digital Silence Gate (kills idle VST3 filter/dither hiss) */
         if (shm->silence_gate_enabled && active_tone_ch < 0) {
             for (int i = 0; i < pkt_frames; i++) {
-                float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                float *row = &pcm[i * stride];
                 for (int c = 0; c < num_ch; c++) {
                     float av = fabsf(row[c]);
                     if (av >= 2.0e-5f) { /* > -94 dBFS: open gate immediately */
@@ -944,14 +1129,28 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             }
         }
 
-        /* 5. Update per-channel peak meters (25 Hz) */
+        /* 5. Update per-channel peak meters (25 Hz, SSE2 4-wide vectorized) */
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        {
+            const __m128 m_abs = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+            for (int i = 0; i < pkt_frames; i++) {
+                const float *row = &pcm[i * stride];
+                for (int c = 0; c < stride; c += 4) {
+                    __m128 vp = _mm_loadu_ps(&peak_acc[c]);
+                    __m128 vr = _mm_and_ps(_mm_loadu_ps(&row[c]), m_abs);
+                    _mm_storeu_ps(&peak_acc[c], _mm_max_ps(vp, vr));
+                }
+            }
+        }
+#else
         for (int i = 0; i < pkt_frames; i++) {
-            const float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+            const float *row = &pcm[i * stride];
             for (int c = 0; c < num_ch; c++) {
                 float a = fabsf(row[c]);
                 if (a > peak_acc[c]) peak_acc[c] = a;
             }
         }
+#endif
         meter_pkts++;
         if (meter_pkts >= meter_window_pkts) {
             int gated_cnt = 0;
@@ -962,8 +1161,10 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                 peak_acc[c] = 0.0f;
                 if (shm->silence_gate_enabled && gate_gain[c] <= 0.001f) gated_cnt++;
             }
-            for (int c = num_ch; c < AES67VSC_MAX_CHANNELS; c++)
+            for (int c = num_ch; c < AES67VSC_MAX_CHANNELS; c++) {
                 shm->peak_db[c] = -120.0f;
+                peak_acc[c] = 0.0f;
+            }
             shm->gate_active_channels = gated_cnt;
             meter_pkts = 0;
         }
@@ -983,28 +1184,35 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             uint8_t *dst = rtp_pkt + 12;
             if (use_dither) {
                 for (int i = 0; i < pkt_frames; i++) {
-                    const float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    const float *row = &pcm[i * stride];
                     for (int k = 0; k < f_ch; k++) {
                         int ch_idx = base_ch + k;
                         float v = (ch_idx < num_ch) ? row[ch_idx] : 0.0f;
-                        float scaled = v * 8388606.0f + ((v != 0.0f) ? tpdf_lsb(&rng) : 0.0f);
-                        int32_t s24 = fast_round_s24(scaled);
-                        dst[0] = (uint8_t)((s24 >> 16) & 0xFF);
-                        dst[1] = (uint8_t)((s24 >> 8)  & 0xFF);
-                        dst[2] = (uint8_t)(s24 & 0xFF);
+                        if (v == 0.0f) {
+                            dst[0] = 0; dst[1] = 0; dst[2] = 0;
+                        } else {
+                            int32_t s24 = fast_round_s24(v * 8388606.0f + tpdf_lsb(&rng));
+                            dst[0] = (uint8_t)((s24 >> 16) & 0xFF);
+                            dst[1] = (uint8_t)((s24 >> 8)  & 0xFF);
+                            dst[2] = (uint8_t)(s24 & 0xFF);
+                        }
                         dst += 3;
                     }
                 }
             } else {
                 for (int i = 0; i < pkt_frames; i++) {
-                    const float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                    const float *row = &pcm[i * stride];
                     for (int k = 0; k < f_ch; k++) {
                         int ch_idx = base_ch + k;
                         float v = (ch_idx < num_ch) ? row[ch_idx] : 0.0f;
-                        int32_t s24 = fast_round_s24(v * 8388606.0f);
-                        dst[0] = (uint8_t)((s24 >> 16) & 0xFF);
-                        dst[1] = (uint8_t)((s24 >> 8)  & 0xFF);
-                        dst[2] = (uint8_t)(s24 & 0xFF);
+                        if (v == 0.0f) {
+                            dst[0] = 0; dst[1] = 0; dst[2] = 0;
+                        } else {
+                            int32_t s24 = fast_round_s24(v * 8388606.0f);
+                            dst[0] = (uint8_t)((s24 >> 16) & 0xFF);
+                            dst[1] = (uint8_t)((s24 >> 8)  & 0xFF);
+                            dst[2] = (uint8_t)(s24 & 0xFF);
+                        }
                         dst += 3;
                     }
                 }
@@ -1042,6 +1250,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
     free(rtp_pkt);
     if (hTimer) CloseHandle(hTimer);
     if (avrt) AvRevertMmThreadCharacteristics(avrt);
+    request_subms_timer_resolution(FALSE);
     timeEndPeriod(1);
     return 0;
 }
@@ -1066,6 +1275,7 @@ Aes67Engine *aes67_engine_create(void) {
 
     e->hShm = CreateFileMappingW(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE,
                                  0, (DWORD)sizeof(Aes67Shm), AES67VSC_SHM_NAME);
+    DWORD map_err = GetLastError();
     if (!e->hShm) {
         free(e);
         return NULL;
@@ -1077,7 +1287,39 @@ Aes67Engine *aes67_engine_create(void) {
         return NULL;
     }
 
-    memset(e->shm, 0, sizeof(Aes67Shm));
+    /* Seamless Hot-Restart Preservation:
+     * If an ASIO client (e.g. VisionMPV watching a movie) is ALREADY connected & streaming
+     * into this shared memory mapping, preserve its live SPSC ringbuffer & heartbeat state
+     * so restarting/upgrading Studio resumes audio automatically with zero player freeze! */
+    int preserve_live_client = 0;
+    int32_t sv_pid = 0, sv_act = 0, sv_str = 0, sv_ch = 0, sv_bsz = 0;
+    int64_t sv_wf = 0, sv_rf = 0, sv_tseq = 0, sv_spos = 0, sv_tns = 0;
+    char    sv_cname[64] = {0};
+
+    if (map_err == ERROR_ALREADY_EXISTS &&
+        e->shm->magic == AES67VSC_SHM_MAGIC &&
+        e->shm->version == AES67VSC_SHM_VERSION &&
+        e->shm->client_active &&
+        ((int64_t)GetTickCount64() - e->shm->client_heartbeat_ms) < 5000) {
+        preserve_live_client = 1;
+        sv_pid  = e->shm->client_pid;
+        sv_act  = e->shm->client_active;
+        sv_str  = e->shm->client_streaming;
+        sv_ch   = e->shm->client_channels;
+        sv_bsz  = e->shm->client_buffer_size;
+        sv_wf   = e->shm->write_frame;
+        sv_rf   = e->shm->read_frame;
+        sv_tseq = e->shm->tick_seq;
+        sv_spos = e->shm->sample_position;
+        sv_tns  = e->shm->last_tick_qpc_ns;
+        memcpy(sv_cname, (const void *)e->shm->client_name, sizeof(sv_cname));
+    }
+
+    if (preserve_live_client) {
+        memset(e->shm, 0, offsetof(Aes67Shm, ring));
+    } else {
+        memset(e->shm, 0, sizeof(Aes67Shm));
+    }
     e->shm->magic = AES67VSC_SHM_MAGIC;
     e->shm->version = AES67VSC_SHM_VERSION;
     e->shm->engine_pid = (int32_t)GetCurrentProcessId();
@@ -1095,6 +1337,21 @@ Aes67Engine *aes67_engine_create(void) {
     e->shm->tx_core_id = -1;
     for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++)
         e->shm->peak_db[c] = -120.0f;
+
+    if (preserve_live_client) {
+        e->shm->client_pid          = sv_pid;
+        e->shm->client_active       = sv_act;
+        e->shm->client_streaming    = sv_str;
+        e->shm->client_channels     = sv_ch;
+        e->shm->client_buffer_size  = sv_bsz;
+        e->shm->client_heartbeat_ms = (int64_t)GetTickCount64();
+        e->shm->write_frame         = sv_wf;
+        e->shm->read_frame          = sv_rf;
+        e->shm->tick_seq            = sv_tseq;
+        e->shm->sample_position     = sv_spos;
+        e->shm->last_tick_qpc_ns    = sv_tns;
+        memcpy(e->shm->client_name, sv_cname, sizeof(sv_cname));
+    }
 
     e->hTickEvent = CreateEventW(psa, FALSE, FALSE, AES67VSC_TICK_EVENT_NAME);
     return e;

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ARCH="${1:-amd64}"      # amd64 or arm64
-VERSION="${2:-3.8.0}"
+VERSION="${2:-3.9.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build/linux-${ARCH}"
 DEBROOT="$BUILD/debroot"
