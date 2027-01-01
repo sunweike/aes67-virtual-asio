@@ -213,10 +213,10 @@ static void remove_appdata_file(const char *ascii_name) {
 static void get_posix_cfg_dir(char *dir, size_t cap) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = "/tmp";
-    char base[512];
-    snprintf(base, sizeof(base), "%s/.config", home);
+    char base[448];
+    snprintf(base, sizeof(base), "%.420s/.config", home);
     mkdir(base, 0755);
-    snprintf(dir, cap, "%s/aes67-virtual-asio", base);
+    snprintf(dir, cap, "%.*s/aes67-virtual-asio", (int)(cap > 24 ? cap - 24 : 0), base);
     mkdir(dir, 0755);
 }
 

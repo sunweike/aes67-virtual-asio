@@ -711,9 +711,10 @@ static void *tx_thread_fn(void *arg) {
         uint32_t rtp_ts = (uint32_t)(((__uint128_t)(uint64_t)ptp_ns * (uint32_t)sr) / 1000000000ULL);
         int dither = g_shm->dither_enabled;
 
+        int ch_pf = g_shm->channels_per_flow > 0 ? g_shm->channels_per_flow : 8;
         for (int f = 0; f < g_num_flows; f++) {
             int f_ch = g_flows[f].channels;
-            int base_ch = g_flows[f].ch_offset;
+            int base_ch = f * ch_pf;
             pkt[0] = 0x80;
             pkt[1] = 97;
             wr16be(pkt + 2, seq[f]++);
@@ -864,7 +865,6 @@ static void start_posix_engine(void) {
         snprintf(g_flows[f].stream_name, sizeof(g_flows[f].stream_name), "%s-AES67-%d", host, f + 1);
         g_flows[f].rtp_port = 5004;
         g_flows[f].channels = fch;
-        g_flows[f].ch_offset = f * ch_pf;
         g_flows[f].sample_rate = g_shm->sample_rate;
         g_flows[f].ptime_us = g_shm->ptime_us;
         g_flows[f].session_id = aes67_fnv1a(g_flows[f].stream_name);

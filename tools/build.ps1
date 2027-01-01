@@ -21,17 +21,28 @@ if (-not $msys) {
 
 $hostBin = Join-Path $msys 'ucrt64\bin'
 if ($Arch -eq 'arm64') {
-    $bin     = Join-Path $msys 'clangarm64\bin'
+    $sysroot = (Join-Path $msys 'clangarm64') -replace '\\','/'
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+        $bin     = Join-Path $msys 'clangarm64\bin'
+        $tgtArgs = @()
+        $rcArgs  = @()
+    } else {
+        # Cross-compile ARM64 from x64 Windows host using CLANG64 host LLVM + CLANGARM64 sysroot
+        $bin     = Join-Path $msys 'clang64\bin'
+        $tgtArgs = @('--target=aarch64-w64-windows-gnu', "--sysroot=$sysroot", '-fuse-ld=lld')
+        $rcArgs  = @('--target=aarch64-w64-mingw32')
+    }
     $cc      = Join-Path $bin 'clang.exe'
     $cxx     = Join-Path $bin 'clang++.exe'
-    $windres = Join-Path $bin 'windres.exe'
-    if (-not (Test-Path $windres)) { $windres = Join-Path $bin 'llvm-windres.exe' }
-    $cflags   = @('-O3', '-fno-math-errno', '-Wall', '-Wextra', '-Wno-unused-command-line-argument', '-DUNICODE', '-D_UNICODE')
-    $cxxflags = @('-O3', '-fno-math-errno', '-std=c++17', '-Wall', '-Wextra', '-Wno-unused-command-line-argument', '-DUNICODE', '-D_UNICODE')
+    $windres = Join-Path $bin 'llvm-windres.exe'
+    if (-not (Test-Path $windres)) { $windres = Join-Path $bin 'windres.exe' }
+    $cflags   = $tgtArgs + @('-O3', '-fno-math-errno', '-Wall', '-Wextra', '-Wno-unused-command-line-argument', '-DUNICODE', '-D_UNICODE')
+    $cxxflags = $tgtArgs + @('-O3', '-fno-math-errno', '-std=c++17', '-Wall', '-Wextra', '-Wno-unused-command-line-argument', '-DUNICODE', '-D_UNICODE')
     $staticFlags = @('-static')
     $asioDllName = 'aes67_asio_arm64.dll'
 } else {
     $bin     = $hostBin
+    $rcArgs  = @()
     $cc      = Join-Path $bin 'gcc.exe'
     $cxx     = Join-Path $bin 'g++.exe'
     $windres = Join-Path $bin 'windres.exe'
@@ -59,7 +70,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed compiling gen_icon.cpp' }
 & (Join-Path $build 'gen_icon.exe') (Join-Path $build 'studio.ico')
 if ($LASTEXITCODE -ne 0) { throw 'Failed generating studio.ico' }
 
-& $windres -I (Join-Path $root 'app') (Join-Path $root 'app\app.rc') -O coff -o (Join-Path $build "app.$Arch.res.o")
+& $windres @rcArgs -I (Join-Path $root 'app') (Join-Path $root 'app\app.rc') -O coff -o (Join-Path $build "app.$Arch.res.o")
 if ($LASTEXITCODE -ne 0) { throw 'Failed compiling app.rc' }
 
 Write-Host "[2/8] Compiling core C modules ($Arch)..."
@@ -140,7 +151,7 @@ Copy-Item (Join-Path $root 'docs\VISION_MPV_API.md') (Join-Path $dist 'VISION_MP
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE') -Force
 
 Write-Host "[6/8] Building Uninstall.exe & compressing LZNT1 single-file installer payload ($Arch)..."
-& $windres -I (Join-Path $root 'installer') (Join-Path $root 'installer\uninstall.rc') -O coff -o (Join-Path $build "uninstall.$Arch.res.o")
+& $windres @rcArgs -I (Join-Path $root 'installer') (Join-Path $root 'installer\uninstall.rc') -O coff -o (Join-Path $build "uninstall.$Arch.res.o")
 if ($LASTEXITCODE -ne 0) { throw 'Failed compiling uninstall.rc' }
 & $cxx @cxxflags -municode -mwindows `
     (Join-Path $root 'installer\uninstall.cpp') `
@@ -173,7 +184,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed packing payload.bin' }
 $setupName = "AES67-Virtual-Soundcard-Studio-Setup-v$Version-win-$Arch.exe"
 $setupOut  = Join-Path $legacyDist $setupName
 Write-Host "[7/8] Building single-file Dark Studio Setup EXE ($setupName)..."
-& $windres -I (Join-Path $root 'installer') (Join-Path $root 'installer\setup.rc') -O coff -o (Join-Path $build "setup.$Arch.res.o")
+& $windres @rcArgs -I (Join-Path $root 'installer') (Join-Path $root 'installer\setup.rc') -O coff -o (Join-Path $build "setup.$Arch.res.o")
 if ($LASTEXITCODE -ne 0) { throw 'Failed compiling setup.rc' }
 & $cxx @cxxflags -municode -mwindows `
     (Join-Path $root 'installer\setup.cpp') `
