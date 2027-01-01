@@ -139,16 +139,54 @@ jobs:
           path: release-pkgs
           merge-multiple: true
 
-      - name: Generate SHA256 Checksums
+      - name: Generate Checksums & Detailed Release Notes
         run: |
           cd release-pkgs
           ls -lh
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - uses: actions/checkout@v4
+        with:
+          path: repo-src
+
+      - name: Assemble Rich Chinese Release Body
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          python3 - "$TAG" <<'PY'
+          import sys, pathlib, re
+          tag = sys.argv[1]
+          cl = pathlib.Path("repo-src/CHANGELOG.md").read_text(encoding="utf-8")
+          sums = pathlib.Path("release-pkgs/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          m = re.search(rf"(##\s+{re.escape(tag)}\b.*?)(?=\n##\s+v|\Z)", cl, re.S)
+          sec = m.group(1).strip() if m else cl.split("\n---\n")[0].strip()
+          body = f"""{sec}
+
+          ---
+
+          ### 📦 全平台安装包选型指南
+
+          | 操作系统与芯片架构 | 推荐下载文件 | 安装方式说明 |
+          | :--- | :--- | :--- |
+          | **Windows 10/11 x64** (Intel / AMD 主流电脑) | `AES67-Virtual-Soundcard-Studio-Setup-{tag}-win-x64.exe` | **推荐**：双击一键安装，自动同时注册 **64 位 + 32 位** `AES67 Virtual ASIO` 驱动并创建桌面快捷方式（亦提供 `Portable-...-win-x64.zip` 绿色便携包） |
+          | **Windows 11 ARM64** (骁龙 X 等 ARM 电脑) | `AES67-Virtual-Soundcard-Studio-Setup-{tag}-win-arm64.exe` | 双击一键安装原生 ARM64 主程序与 `aes67_asio_arm64.dll` 驱动 |
+          | **macOS 12–15+** (Apple Silicon M1–M4 + Intel 通用) | `AES67-Virtual-Soundcard-Studio-{tag}-macos-universal.pkg` | 双击一键安装原生用户态 CoreAudio HAL 虚拟声卡驱动与 `AES67 Virtual Soundcard Studio.app` |
+          | **Linux x86_64 (`amd64`)** (Ubuntu / Debian 等) | `aes67-virtual-soundcard_{tag.lstrip('v')}_linux_amd64.deb` | `sudo dpkg -i *.deb` 一键安装（其他发行版可解压 `linux-x86_64.tar.gz`） |
+          | **Linux ARM64 (`aarch64`)** (树莓派 5 / ARM 主机) | `aes67-virtual-soundcard_{tag.lstrip('v')}_linux_arm64.deb` | `sudo dpkg -i *.deb` 一键安装（或解压 `linux-arm64.tar.gz`） |
+
+          ### 🔐 SHA256 文件完整性校验 (`SHA256SUMS.txt`)
+          ```text
+          {sums}
+          ```
+          """
+          body = "\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines())
+          pathlib.Path("RELEASE_BODY.md").write_text(body.strip() + "\n", encoding="utf-8")
+          PY
+
       - name: Publish GitHub Release Assets
         uses: softprops/action-gh-release@v2
         with:
           name: "AES67 虚拟声卡 Studio ${{ github.ref_name }} (Windows x64/x86/ARM64 · macOS Universal · Linux amd64/arm64)"
-          generate_release_notes: true
+          body_path: RELEASE_BODY.md
+          generate_release_notes: false
           files: release-pkgs/*
