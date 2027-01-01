@@ -196,7 +196,7 @@ jobs:
       - name: Publish GitHub Release Assets
         uses: softprops/action-gh-release@v2
         with:
-          name: "AES67 虚拟声卡 Studio ${{ github.ref_name }} (Windows x64/x86/ARM64 · macOS Universal · Linux amd64/arm64)"
+          name: "AES67 虚拟声卡 Studio ${{ github.ref_name }}"
           body_path: RELEASE_BODY.md
           generate_release_notes: false
           files: release-pkgs/*
