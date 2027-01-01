@@ -1,68 +1,67 @@
-# AES67 虚拟声卡 Studio v3.5 (公开发布版 · 全声道通用 & 免装 DVS / 免装 Dante Controller)
+# AES67 虚拟声卡 Studio v3.8 (全平台公开发布版 · Windows / macOS / Linux · 免装 DVS / 免装 Dante Controller)
 
-一款完全独立、免费开源、零第三方运行时依赖的 Windows 10/11 64 位 **AES67 虚拟 ASIO 声卡与硬件解码器控制工作站**。可直接替代收费的 Audinate DVS（Dante Virtual Soundcard）与 Dante Controller，开箱兼容 **立体声 2.0、5.1 / 7.1 环绕声、5.1.4 / 7.1.4 / 9.1.6 全景声影院、乃至 24 / 32 / 64 通道专业录音棚系统**，以及所有支持 **Dante (AES67 模式) / RAVENNA / Q-SYS / Merging / Genelec UNIO / Neumann / Linux PipeWire** 的网络音频硬件。
+一款完全独立、免费开源、零第三方运行时依赖的 **跨平台 AES67 虚拟多声道声卡与硬件解码器控制工作站**。可直接替代收费的 Audinate DVS（Dante Virtual Soundcard）与 Dante Controller，原生支持 **Windows (x64 + 32 位 WOW64 ASIO / ARM64)**、**macOS (Apple Silicon M1–M4 + Intel Universal2 CoreAudio HAL)** 与 **Linux (x86_64 / ARM64 PipeWire & PulseAudio)**，开箱兼容 **立体声 2.0、5.1 / 7.1 环绕声、5.1.4 / 7.1.4 / 9.1.6 全景声影院、乃至 24 / 32 / 64 通道专业录音棚系统**，以及所有支持 **Dante (AES67 模式) / RAVENNA / Q-SYS / Merging / Genelec UNIO / Neumann / Linux PipeWire** 的网络音频硬件。
 
-![AES67 虚拟声卡 Studio v3.5 主界面](docs/studio_v35_main.png)
+![AES67 虚拟声卡 Studio 主界面](docs/studio_v35_main.png)
 
 ![内置解码器路由与硬件配置中心](docs/studio_v35_router.png)
 
-## 公开发布版 (v3.5) 核心亮点
+## 全平台安装包下载矩阵 ([GitHub Releases](https://github.com/sunweike/aes67-virtual-asio/releases))
+
+| 操作系统与芯片架构 | 原生虚拟声卡驱动架构 | 官方安装包 / 便携包 |
+| :--- | :--- | :--- |
+| **Windows 10/11 x64** (Intel / AMD) | **64 位 + 32 位双架构 ASIO COM 驱动** (`aes67_asio_x64.dll` + `aes67_asio_x86.dll`) | `AES67-Virtual-Soundcard-Studio-Setup-v3.8.0-win-x64.exe` (单文件一键安装向导)<br>`AES67-Virtual-Soundcard-Studio-Portable-v3.8.0-win-x64.zip` (绿色便携包) |
+| **Windows 11 ARM64** (Snapdragon X) | **原生 ARM64 ASIO COM 驱动** (`aes67_asio_arm64.dll`) | `AES67-Virtual-Soundcard-Studio-Setup-v3.8.0-win-arm64.exe`<br>`AES67-Virtual-Soundcard-Studio-Portable-v3.8.0-win-arm64.zip` |
+| **macOS 12–15+** (Apple Silicon `arm64` + Intel `x86_64`) | **原生用户态 CoreAudio HAL 驱动** (`AES67VirtualSoundcard.driver` Universal2) + `.app` 工作站 | `AES67-Virtual-Soundcard-Studio-v3.8.0-macos-universal.pkg` (双击一键安装)<br>`AES67-Virtual-Soundcard-Studio-v3.8.0-macos-universal.tar.gz` |
+| **Linux x86_64 (`amd64`)** (Ubuntu / Debian / Arch / Fedora) | **POSIX `SCHED_FIFO` 硬实时引擎** + **PipeWire / PulseAudio 虚拟多声道声卡** | `aes67-virtual-soundcard_3.8.0_linux_amd64.deb`<br>`AES67-Virtual-Soundcard-Studio-v3.8.0-linux-x86_64.tar.gz` |
+| **Linux ARM64 (`aarch64`)** (Raspberry Pi 5 / ARM 服务器 / 嵌入式播放器) | **POSIX `SCHED_FIFO` 硬实时引擎** + **PipeWire / PulseAudio 虚拟多声道声卡** | `aes67-virtual-soundcard_3.8.0_linux_arm64.deb`<br>`AES67-Virtual-Soundcard-Studio-v3.8.0-linux-arm64.tar.gz` |
+
+---
+
+## 核心技术亮点
 
 ### 1. 全声道自适应（不限规格，1–64 通道任意定义）
 - **全场景快捷预设 + 自由手输**：内置 `2.0 / 5.1 / 7.1 / 5.1.4(10) / 7.1.4(12) / 9.1.6(16) / 24ch / 32ch / 64ch` 快捷切换，同时支持手动输入 `1–64` 任意通道数与 `1–16` 每流通道数（自动 MTU 防分片保护 `<= 1440B`）。
-- **双模式智能声道标签**：
-  - 若解码器硬件内设置了自定义通道名（如 `低音炮`、`地面前左`），主界面电平桥会自动反向映射真实物理音箱名；
-  - 若未改名或离线使用，自动匹配对应声道数的 ITU/SMPTE 标准声道角色提示（`2.0` 至 `9.1.6` 全覆盖）。
-- **全通道自适应自动巡检（`▶ 全通道巡检`）**：按当前设定的总通道数（无论是 2 路还是 64 路）自动逐通道平滑淡入发声测试，测完自动归零静音。
+- **双模式智能声道标签**：若解码器硬件内设置了自定义通道名（如 `低音炮`、`地面前左`），主界面电平桥会自动反向映射真实物理音箱名；否则自动匹配 ITU/SMPTE 标准声道角色提示（`2.0` 至 `9.1.6` 全覆盖）。
 
-### 2. 免装 Dante Controller：多解码器直连路由 & 全品牌兼容
-- **多解码器自动发现与切换**：通过 mDNS (`_netaudio-arc._udp`) + PTP 主时钟自动发现局域网内多台 Dante / 兼容解码器（支持 `ARC 0x2729 / 0x27FF / 0x2809` 全系固件，支持最多 64 路分页读写），无任何硬编码网段限制（`169.254.x.x` 直连与 `192.168.x.x / 10.x.x.x` 交换机组网通吃）。
-- **硬件接收缓冲延迟直写（`ARC 0x1100 / 0x1101 + 0x1F01`）**：自动读取解码器芯片支持的最低硬件缓冲能力（如 Ultimo `2.0 ms`、Brooklyn/Hex4000 `1.0 ms`），可在软件内一键将解码器硬件缓冲设为 **`1.0 ms / 2.0 ms / 5.0 ms / 10.0 ms`** 并固化至硬件闪存。
-- **新设备一键开启硬件 AES67 模式（`ConMon 0x1006`）**：针对刚拆封出厂默认关闭 AES67 的全新 Dante 解码器，无需安装官方控制器即可直接下发开启 AES67 RTP 模式并重启生效。
-- **标准 `.SDP` 描述文件一键导出**：面向非 Dante 的纯 AES67 / RAVENNA / Q-SYS / Merging / PipeWire 接收端，一键生成符合 RFC 4566 / AES67 规范的 `.sdp` 文件直接导入。
-- **按音箱名智能绑定（`★ 按音箱名智能绑定 (MPV)`）& 一键继承原线序**：
-  - 自动语义识别解码器硬件内的中英文音箱命名（如 `低音炮/LFE`、`侧环绕左/SL`、`后环绕左/BL`、`后天空右/TBR` 等），一键按 Windows / SMPTE `waveext`（视界 MPV / Dirac Live / Dolby Atmos 标准声道序）精准对齐路由，彻底避免从 REAPER 等自定义轨道宿主迁移时的侧/后/天空声道错位；
-  - 从 DVS 迁移时自动备份原路由并支持一键无损切回。
+### 2. 免装 Dante Controller：跨平台内置多解码器直连路由 & 全品牌兼容
+- **多解码器自动发现与切换**：通过 mDNS (`_netaudio-arc._udp`) + PTP 主时钟自动发现局域网内多台 Dante / 兼容解码器（支持 `ARC 0x2729 / 0x27FF / 0x2809` 全系固件，最多 64 路分页读写），`169.254.x.x` 独立网卡直连与 `192.168.x.x / 10.x.x.x` 交换机组网通吃。
+- **按音箱名智能绑定（`★ 按音箱名智能绑定 (MPV / Atmos)`）**：自动语义识别解码器硬件内的中英文音箱命名（如 `低音炮/LFE`、`侧环绕左/SL`、`后环绕左/BL`、`后天空右/TBR` 等），一键按 SMPTE `waveext`（视界 MPV / Dirac Live / Dolby Atmos 标准声道序）精准对齐路由。
+- **硬件接收缓冲延迟直写（`1.0 / 2.0 / 5.0 / 10.0 ms`）**、**新设备一键开启硬件 AES67 模式（`ConMon 0x1006`）** 与 **标准 `.SDP` 描述文件一键导出**。
 
-### 3. 端到端闭环遥测 & 断电重连自愈看门狗
-- **解码器 FPGA 内部心跳遥测（`224.0.0.233:8708`）**：实时解析解码器每秒广播的硬件健康包，直接在主面板展示 **解码器 FPGA 内部实测收包抖动（实测 `< 1 sample / 0.0 µs`）**、**硬件级迟到/丢包计数（`0`）** 与 **解码器内部时钟频偏（ppm）**。
-- **断电重连与先开机后开解码器热插拔自愈看门狗**：支持直连专用网卡（如 Intel I210 静态 IP / `dante` 网卡）在解码器关机断连状态下先行启动绑定；一旦监测到解码器通电上线（Link-Up），自动刷新 IGMP 组播成员关系并静默补发 `0x3201` 激活握手，100% 秒锁流。
+### 3. 硬实时超低抖动、端到端 FPGA 遥测 & 六重防爆音/控噪保护
+- **全平台硬实时调度**：Windows `MMCSS Pro Audio + QPC` / macOS `THREAD_TIME_CONSTRAINT_POLICY` / Linux `SCHED_FIFO + clock_nanosleep`，实测发端抖动 `P50 = 0.0 µs / P99 = 0.0 µs`；实时解析解码器 `224.0.0.233:8708` FPGA 硬件健康心跳包并在冷启动上电时自动静默重锁路由。
+- **六重防爆音与数字控噪**：NaN/Inf 硬件熔断、10ms 余弦平滑淡入/真实波形排空淡出、溢出交叉淡化、欠载迟滞恢复、`-96 dBFS` 150ms VST3 尾音自动归零静音门、测试信号 `-20 dBFS` 硬限幅。
 
-### 4. 硬实时超低抖动与六重防爆音/控噪保护
-- **硬实时架构**：收发与控制彻底解耦 + Wait-Free SeqLock + 7 点中值去毛刺二阶临界阻尼 PLL + MMCSS `Pro Audio (CRITICAL)` + 独立高编号 CPU 核隔离，实测发端 `P50 = 0.0 µs / P99 = 0.0 µs / 峰值 < 10 µs`。
-- **六重防爆音与数字控噪**：
-  1. **NaN / Inf / 非规格化浮点硬件熔断**；
-  2. **10 ms 余弦（$C^1$ Raised-Cosine）平滑淡入与 `ASIOStop` 真实波形排空淡出**；
-  3. **时间跳变与缓冲溢出交叉淡化（Crossfade）**；
-  4. **欠载迟滞恢复（Underrun Hysteresis）**；
-  5. **静音零抖动自动门限 + `-96 dBFS` 超低电平 VST3 尾音静音门**（暂停或黑场无声超过 150ms 自动平滑归零为纯 `0x000000`，有信号 `0.5 ms` 瞬时无感打开）；
-  6. **持续 0 数字静音保活 + 测试信号 `-20 dBFS` 硬限幅保护**。
+### 4. 32-bit 无损数字前级、`1.0 ms` 前瞻联动防削波 & 视界 MPV 本地联动 API
+- **`+30.1 dBFS` 超大浮点余量 + `1.0 ms` 前瞻多声道联动防削波（Lookahead Channel-Linked Anti-Clip Limiter）**：`<= -0.10 dBFS` 时 `O(1)` 指针零拷贝 `100%` 比特直通零音染；过载瞬间提前 `1.0 ms` 将全部 1–64 声道等比例平滑压回 `-0.10 dBFS`（`18 ms` 低频保持 + `135 ms` 柔和释放），全景声声像 100% 不漂移。
+- **全平台统一本地 HTTP JSON 联动 API (`http://127.0.0.1:18670/api/v1`)**：跨平台支持音量推子、Mute、Dim `-20 dB`、纯后级防炸箱安全上限（`0..-36 dB`）与实时锁流状态查询（详见 [docs/VISION_MPV_API.md](docs/VISION_MPV_API.md)）。
 
-### 5. 32-bit 无损数字前级总音量、1ms 前瞻联动防削波、纯后级防炸箱保护 & 视界 MPV 本地联动 API
-- **Dirac / VST3 后级 32-bit 浮点无损调音 + `+30 dBFS` 超大浮点余量前瞻防削波**：
-  - ASIO 共享内存全程保留高达 `+30.1 dBFS`（`±32.0f`）未削波 32-bit Float 动态余量（即使视界 MPV 拉到 `130%` 或 Dirac Live 房间校正抬升 `+10 dB` 亦不丢波形）；
-  - 内置 **`1.0 ms` 前瞻多声道联动防削波（Lookahead Channel-Linked Anti-Clip Limiter）**：`<= -0.10 dBFS` 时 `O(1)` 指针零拷贝 `100%` 比特直通零音染；过载瞬间提前 `1.0 ms` 将全部 1–64 声道等比例平滑压回 `-0.10 dBFS`（`18 ms` 低频保持 + `135 ms` 柔和释放），既根治削波破音又保证全景声声像 100% 不漂移。
-  - 支持主界面推子拖拽、鼠标滚轮微调、**一键静音（Mute）**、**一键闪避（Dim `-20 dB`）**、**纯后级防炸箱上限锁（`0 / -6 / -12 / -18 / -24 dB`）** 与 **全局遥控音量键接管**。
-- **内置本地 HTTP JSON 联动 API (`http://127.0.0.1:18670/api/v1`)**：零防火墙弹窗、支持 CORS 与自动端口发现（`%APPDATA%\AES67VirtualSoundcard\api_endpoint.json`），方便 **视界 MPV** 等播放器直接联动控制前级音量与读取实时硬件锁流遥测（详见 [docs/VISION_MPV_API.md](docs/VISION_MPV_API.md)）。
+---
 
-## 快速上手（单文件 `.exe` 一键安装 · 10 秒开箱即用）
+## 各平台快速安装指南
 
-1. **推荐（单文件安装版）**：下载并双击 **`AES67-Virtual-Soundcard-Studio-Setup-x64.exe`**，点击 **「立即一键安装」**——安装程序会自动完成：
-   - 解压安装至 `C:\Program Files\AES67 Virtual Soundcard Studio`；
-   - **自动向 Windows 注册 64 位 `AES67 Virtual ASIO` 驱动**（无需手动点击注册）；
-   - **自动创建桌面与开始菜单高清图标快捷方式** + **开启开机静默自启** + 注册系统标准「已安装的应用」一键干净卸载。
-2. **便携绿色版（可选）**：也可直接运行 `dist\AES67VirtualSoundcard.exe` 并点一次右上角「注册驱动」。
-3. 点击右上角 **「内置路由」**：
-   - **Dante / 兼容解码器**：点击 **「★ 按音箱名智能绑定 (MPV)」**（或「⚡ 继承原通道号绑定」），按需将硬件缓冲设为 `2.0 ms`（独享网卡直连推荐）或 `5.0 ms`（家用交换机推荐）；
-   - **RAVENNA / Q-SYS 等非 Dante 设备**：点击 **「导出 .SDP」** 导入接收设备网页后台。
-4. 在 **视界 MPV** / REAPER / Foobar2000 等软件中选择音频输出设备 **`ASIO：AES67 Virtual ASIO`** 即可享受零爆音无损多声道直出！
+### Windows (x64 / x86 / ARM64)
+1. 下载并双击 **`AES67-Virtual-Soundcard-Studio-Setup-v3.8.0-win-x64.exe`**（ARM64 电脑下载 `win-arm64.exe`），点击 **「立即一键安装」**（自动安装程序、同时注册 64 位与 32 位 `AES67 Virtual ASIO` 驱动、创建桌面快捷方式并开启开机静默自启）。
+2. 在 **视界 MPV** / REAPER / Foobar2000 等软件中选择 **`ASIO：AES67 Virtual ASIO`** 即可无损多声道直出！
 
-## 编译构建（零外部依赖静态打包）
+### macOS (Apple Silicon M1/M2/M3/M4 & Intel Universal)
+1. 下载并安装 **`AES67-Virtual-Soundcard-Studio-v3.8.0-macos-universal.pkg`**（自动安装 `/Library/Audio/Plug-Ins/HAL/AES67VirtualSoundcard.driver` CoreAudio 虚拟声卡并刷新 `coreaudiod`）。
+2. 在「启动台 / 应用程序」中打开 **`AES67 Virtual Soundcard Studio.app`**（自动打开 `http://127.0.0.1:18670/` 暗黑工作站控制台），并在 macOS「系统设置 → 声音」或播放器中选择 **`AES67 Virtual Soundcard Studio`**。
 
-需要 MSYS2 UCRT64（支持环境变量 `VISION_MSYS2_ROOT`，默认 `F:\huanjing\msys64`）：
+### Linux (Ubuntu / Debian / PipeWire `amd64` & `arm64`)
+1. 安装 `.deb` 包：
+   ```bash
+   sudo dpkg -i aes67-virtual-soundcard_3.8.0_linux_amd64.deb
+   systemctl --user enable --now aes67-studio.service
+   aes67-pipewire-bridge 16 48000 &
+   ```
+2. 浏览器访问 `http://127.0.0.1:18670/` 打开暗黑工作站控制台（网卡切换、32-bit 数字前级、内置 Dante 路由），并在系统声音/mpv 中选择 **`AES67_Virtual_Soundcard_Studio`**。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\build.ps1
-```
+---
 
-产物位于 `dist\` 目录（仅 `AES67VirtualSoundcard.exe` + `aes67_asio_x64.dll` + 备用注册脚本），纯静态链接，打包即可直接分发给任何 Windows 10/11 64 位用户运行。
+## 源码编译构建
+
+- **Windows (`x64` / `arm64`)**：`powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Arch x64`
+- **macOS (`Universal2`)**：`./macos/build_macos_pkg.sh 3.8.0`
+- **Linux (`amd64` / `arm64`)**：`./linux/build_linux_packages.sh amd64 3.8.0`

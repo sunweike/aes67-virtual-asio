@@ -5,7 +5,12 @@
 #include <windows.h>
 #include <avrt.h>
 #include <mmsystem.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#define AES67_CPU_PAUSE() _mm_pause()
+#else
+#define AES67_CPU_PAUSE() YieldProcessor()
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -124,9 +129,13 @@ static inline float sanitize_sample(float v, int64_t *nan_cnt) {
     return v;
 }
 
-/* Fast SSE2 hardware round-to-nearest int32 (1 cycle, zero FPU control-word overhead) */
+/* Fast hardware round-to-nearest int32 (SSE2 on x86/x64, ARMv8 FCVTNS/lrintf on ARM64) */
 static inline int32_t fast_round_s24(float scaled) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     int32_t s24 = _mm_cvtss_si32(_mm_set_ss(scaled));
+#else
+    int32_t s24 = (int32_t)lrintf(scaled);
+#endif
     if (s24 > 8388607)  s24 = 8388607;
     if (s24 < -8388607) s24 = -8388607;
     return s24;
@@ -538,7 +547,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             now_qpc = qpc_now();
             now_ptp_ns = aes67_ptp_eval_ns(&ptp_snap, now_qpc);
             if (now_ptp_ns >= target_ptp_ns) break;
-            _mm_pause();
+            AES67_CPU_PAUSE();
         }
         if (InterlockedCompareExchange(&e->stop_flag, 0, 0)) break;
 

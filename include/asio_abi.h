@@ -170,31 +170,40 @@ static const GUID CLSID_AES67VirtualASIO = {
 #define AES67_ASIO_DRV_DESC   L"AES67 Virtual Soundcard ASIO Driver"
 
 #ifdef __cplusplus
+/* Steinberg ASIO 2.3 calling convention:
+ * - On 64-bit Windows (x64 & ARM64): unified MS ABI (STDMETHODCALLTYPE == __thiscall).
+ * - On 32-bit Windows (x86 / WOW64): IUnknown uses __stdcall, IASIO methods use C++ __thiscall. */
+#if defined(__i386__) || defined(_M_IX86)
+#define ASIO_METHOD_CALL __thiscall
+#else
+#define ASIO_METHOD_CALL STDMETHODCALLTYPE
+#endif
+
 /* Exact IASIO COM interface (21 methods after IUnknown = 24 vtbl slots). */
 struct IASIO : public IUnknown {
-    virtual ASIOBool  STDMETHODCALLTYPE init(void *sysHandle) = 0;
-    virtual void      STDMETHODCALLTYPE getDriverName(char *name) = 0;
-    virtual long      STDMETHODCALLTYPE getDriverVersion() = 0;
-    virtual void      STDMETHODCALLTYPE getErrorMessage(char *string) = 0;
-    virtual ASIOError STDMETHODCALLTYPE start() = 0;
-    virtual ASIOError STDMETHODCALLTYPE stop() = 0;
-    virtual ASIOError STDMETHODCALLTYPE getChannels(long *numInputChannels, long *numOutputChannels) = 0;
-    virtual ASIOError STDMETHODCALLTYPE getLatencies(long *inputLatency, long *outputLatency) = 0;
-    virtual ASIOError STDMETHODCALLTYPE getBufferSize(long *minSize, long *maxSize,
-                                                      long *preferredSize, long *granularity) = 0;
-    virtual ASIOError STDMETHODCALLTYPE canSampleRate(ASIOSampleRate sampleRate) = 0;
-    virtual ASIOError STDMETHODCALLTYPE getSampleRate(ASIOSampleRate *sampleRate) = 0;
-    virtual ASIOError STDMETHODCALLTYPE setSampleRate(ASIOSampleRate sampleRate) = 0;
-    virtual ASIOError STDMETHODCALLTYPE getClockSources(ASIOClockSource *clocks, long *numSources) = 0;
-    virtual ASIOError STDMETHODCALLTYPE setClockSource(long reference) = 0;
-    virtual ASIOError STDMETHODCALLTYPE getSamplePosition(ASIOSamples *sPos, ASIOTimeStamp *tStamp) = 0;
-    virtual ASIOError STDMETHODCALLTYPE getChannelInfo(ASIOChannelInfo *info) = 0;
-    virtual ASIOError STDMETHODCALLTYPE createBuffers(ASIOBufferInfo *bufferInfos, long numChannels,
-                                                      long bufferSize, ASIOCallbacks *callbacks) = 0;
-    virtual ASIOError STDMETHODCALLTYPE disposeBuffers() = 0;
-    virtual ASIOError STDMETHODCALLTYPE controlPanel() = 0;
-    virtual ASIOError STDMETHODCALLTYPE future(long selector, void *opt) = 0;
-    virtual ASIOError STDMETHODCALLTYPE outputReady() = 0;
+    virtual ASIOBool  ASIO_METHOD_CALL init(void *sysHandle) = 0;
+    virtual void      ASIO_METHOD_CALL getDriverName(char *name) = 0;
+    virtual long      ASIO_METHOD_CALL getDriverVersion() = 0;
+    virtual void      ASIO_METHOD_CALL getErrorMessage(char *string) = 0;
+    virtual ASIOError ASIO_METHOD_CALL start() = 0;
+    virtual ASIOError ASIO_METHOD_CALL stop() = 0;
+    virtual ASIOError ASIO_METHOD_CALL getChannels(long *numInputChannels, long *numOutputChannels) = 0;
+    virtual ASIOError ASIO_METHOD_CALL getLatencies(long *inputLatency, long *outputLatency) = 0;
+    virtual ASIOError ASIO_METHOD_CALL getBufferSize(long *minSize, long *maxSize,
+                                                     long *preferredSize, long *granularity) = 0;
+    virtual ASIOError ASIO_METHOD_CALL canSampleRate(ASIOSampleRate sampleRate) = 0;
+    virtual ASIOError ASIO_METHOD_CALL getSampleRate(ASIOSampleRate *sampleRate) = 0;
+    virtual ASIOError ASIO_METHOD_CALL setSampleRate(ASIOSampleRate sampleRate) = 0;
+    virtual ASIOError ASIO_METHOD_CALL getClockSources(ASIOClockSource *clocks, long *numSources) = 0;
+    virtual ASIOError ASIO_METHOD_CALL setClockSource(long reference) = 0;
+    virtual ASIOError ASIO_METHOD_CALL getSamplePosition(ASIOSamples *sPos, ASIOTimeStamp *tStamp) = 0;
+    virtual ASIOError ASIO_METHOD_CALL getChannelInfo(ASIOChannelInfo *info) = 0;
+    virtual ASIOError ASIO_METHOD_CALL createBuffers(ASIOBufferInfo *bufferInfos, long numChannels,
+                                                     long bufferSize, ASIOCallbacks *callbacks) = 0;
+    virtual ASIOError ASIO_METHOD_CALL disposeBuffers() = 0;
+    virtual ASIOError ASIO_METHOD_CALL controlPanel() = 0;
+    virtual ASIOError ASIO_METHOD_CALL future(long selector, void *opt) = 0;
+    virtual ASIOError ASIO_METHOD_CALL outputReady() = 0;
 };
 #endif
 

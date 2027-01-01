@@ -148,7 +148,7 @@ public:
     }
 
     /* ---- IASIO ---- */
-    ASIOBool STDMETHODCALLTYPE init(void *sysHandle) override {
+    ASIOBool ASIO_METHOD_CALL init(void *sysHandle) override {
         (void)sysHandle;
         if (inited_) return ASIOTrue;
 
@@ -216,15 +216,15 @@ public:
         return ASIOTrue;
     }
 
-    void STDMETHODCALLTYPE getDriverName(char *name) override {
+    void ASIO_METHOD_CALL getDriverName(char *name) override {
         if (name) snprintf(name, 32, "AES67 Virtual ASIO");
     }
 
-    long STDMETHODCALLTYPE getDriverVersion() override {
+    long ASIO_METHOD_CALL getDriverVersion() override {
         return 200;
     }
 
-    void STDMETHODCALLTYPE getErrorMessage(char *string) override {
+    void ASIO_METHOD_CALL getErrorMessage(char *string) override {
         if (string) snprintf(string, 124, "%s", err_msg_);
     }
 
@@ -238,7 +238,7 @@ public:
         return (blks >= 2) ? blks : 2;
     }
 
-    ASIOError STDMETHODCALLTYPE start() override {
+    ASIOError ASIO_METHOD_CALL start() override {
         if (!inited_ || !buffers_created_ || !shm_) return ASE_NotPresent;
         if (running_) return ASE_OK;
         if (!shm_->engine_running) {
@@ -292,7 +292,7 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE stop() override {
+    ASIOError ASIO_METHOD_CALL stop() override {
         if (!running_) return ASE_OK;
         InterlockedExchange(&stop_flag_, 1);
         if (shm_) shm_->client_streaming = 0;
@@ -306,7 +306,7 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE getChannels(long *numInputChannels, long *numOutputChannels) override {
+    ASIOError ASIO_METHOD_CALL getChannels(long *numInputChannels, long *numOutputChannels) override {
         if (!inited_ || !shm_) return ASE_NotPresent;
         if (numInputChannels) *numInputChannels = 0;
         if (numOutputChannels) {
@@ -318,7 +318,7 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE getLatencies(long *inputLatency, long *outputLatency) override {
+    ASIOError ASIO_METHOD_CALL getLatencies(long *inputLatency, long *outputLatency) override {
         if (!inited_ || !shm_) return ASE_NotPresent;
         if (inputLatency) *inputLatency = 0;
         if (outputLatency) {
@@ -328,8 +328,8 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE getBufferSize(long *minSize, long *maxSize,
-                                              long *preferredSize, long *granularity) override {
+    ASIOError ASIO_METHOD_CALL getBufferSize(long *minSize, long *maxSize,
+                                             long *preferredSize, long *granularity) override {
         if (!inited_ || !shm_) return ASE_NotPresent;
         long pref = shm_->preferred_buf_size;
         if (pref < 48 || pref > 2048) pref = 240;
@@ -340,7 +340,7 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE canSampleRate(ASIOSampleRate sampleRate) override {
+    ASIOError ASIO_METHOD_CALL canSampleRate(ASIOSampleRate sampleRate) override {
         if (!inited_ || !shm_) return ASE_NotPresent;
         double eng_sr = (shm_->sample_rate > 0) ? (double)shm_->sample_rate : 48000.0;
         if (sampleRate > eng_sr - 1.0 && sampleRate < eng_sr + 1.0)
@@ -348,19 +348,19 @@ public:
         return ASE_NoClock;
     }
 
-    ASIOError STDMETHODCALLTYPE getSampleRate(ASIOSampleRate *sampleRate) override {
+    ASIOError ASIO_METHOD_CALL getSampleRate(ASIOSampleRate *sampleRate) override {
         if (!inited_ || !shm_) return ASE_NotPresent;
         if (sampleRate) *sampleRate = sample_rate_;
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE setSampleRate(ASIOSampleRate sampleRate) override {
+    ASIOError ASIO_METHOD_CALL setSampleRate(ASIOSampleRate sampleRate) override {
         if (canSampleRate(sampleRate) != ASE_OK) return ASE_NoClock;
         sample_rate_ = sampleRate;
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE getClockSources(ASIOClockSource *clocks, long *numSources) override {
+    ASIOError ASIO_METHOD_CALL getClockSources(ASIOClockSource *clocks, long *numSources) override {
         if (!inited_ || !shm_ || !clocks || !numSources || *numSources < 1)
             return ASE_InvalidParameter;
         clocks[0].index = 0;
@@ -372,11 +372,11 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE setClockSource(long reference) override {
+    ASIOError ASIO_METHOD_CALL setClockSource(long reference) override {
         return (reference == 0) ? ASE_OK : ASE_NotPresent;
     }
 
-    ASIOError STDMETHODCALLTYPE getSamplePosition(ASIOSamples *sPos, ASIOTimeStamp *tStamp) override {
+    ASIOError ASIO_METHOD_CALL getSamplePosition(ASIOSamples *sPos, ASIOTimeStamp *tStamp) override {
         if (!inited_ || !shm_) return ASE_NotPresent;
         uint64_t pos = (uint64_t)InterlockedCompareExchange64(&shm_->sample_position, 0, 0);
         uint64_t ns  = (uint64_t)InterlockedCompareExchange64(&shm_->last_tick_qpc_ns, 0, 0);
@@ -391,7 +391,7 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE getChannelInfo(ASIOChannelInfo *info) override {
+    ASIOError ASIO_METHOD_CALL getChannelInfo(ASIOChannelInfo *info) override {
         if (!inited_ || !shm_ || !info) return ASE_NotPresent;
         if (info->isInput) return ASE_InvalidParameter;
         long max_ch = shm_->num_channels;
@@ -412,8 +412,8 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE createBuffers(ASIOBufferInfo *bufferInfos, long numChannels,
-                                              long bufferSize, ASIOCallbacks *callbacks) override {
+    ASIOError ASIO_METHOD_CALL createBuffers(ASIOBufferInfo *bufferInfos, long numChannels,
+                                             long bufferSize, ASIOCallbacks *callbacks) override {
         if (!inited_ || !shm_) return ASE_NotPresent;
         if (!bufferInfos || !callbacks || numChannels <= 0 || numChannels > AES67VSC_MAX_CHANNELS)
             return ASE_InvalidParameter;
@@ -462,7 +462,7 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE disposeBuffers() override {
+    ASIOError ASIO_METHOD_CALL disposeBuffers() override {
         stop();
         if (buf_storage_) {
             free(buf_storage_);
@@ -474,13 +474,13 @@ public:
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE controlPanel() override {
+    ASIOError ASIO_METHOD_CALL controlPanel() override {
         UINT msg = RegisterWindowMessageW(AES67VSC_SHOW_MSG_NAME);
         if (msg) PostMessageW(HWND_BROADCAST, msg, 0, 0);
         return ASE_OK;
     }
 
-    ASIOError STDMETHODCALLTYPE future(long selector, void *opt) override {
+    ASIOError ASIO_METHOD_CALL future(long selector, void *opt) override {
         (void)opt;
         switch (selector) {
         case kAsioCanTimeInfo:
@@ -490,7 +490,7 @@ public:
         }
     }
 
-    ASIOError STDMETHODCALLTYPE outputReady() override {
+    ASIOError ASIO_METHOD_CALL outputReady() override {
         return ASE_OK;
     }
 

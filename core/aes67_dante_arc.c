@@ -1,9 +1,68 @@
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shlobj.h>
+#include <stdint.h>
+typedef int arc_socklen_t;
+static inline void arc_sleep_ms(int ms) { Sleep((DWORD)(ms)); }
+static inline uint32_t arc_tick_ms(void) { return (uint32_t)GetTickCount(); }
+static inline void arc_set_rcvtimeo(SOCKET s, int ms) {
+    DWORD tv = (DWORD)(ms > 0 ? ms : 600);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+}
+static inline void arc_set_reuse(SOCKET s) {
+    BOOL reuse = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+}
+static inline void arc_set_nonblock(SOCKET s) {
+    u_long nonblock = 1;
+    ioctlsocket(s, FIONBIO, &nonblock);
+}
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <time.h>
+#include <unistd.h>
+typedef int SOCKET;
+typedef socklen_t arc_socklen_t;
+#define INVALID_SOCKET (-1)
+#define closesocket(s) close(s)
+static inline void arc_sleep_ms(int ms) { usleep((useconds_t)(ms > 0 ? ms : 1) * 1000u); }
+static inline uint32_t arc_tick_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL);
+}
+static inline void arc_set_rcvtimeo(SOCKET s, int ms) {
+    int use_ms = (ms > 0) ? ms : 600;
+    struct timeval tv;
+    tv.tv_sec = use_ms / 1000;
+    tv.tv_usec = (use_ms % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+static inline void arc_set_reuse(SOCKET s) {
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
+}
+static inline void arc_set_nonblock(SOCKET s) {
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+}
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,8 +113,7 @@ static SOCKET open_arc_socket(const char *local_ip, int timeout_ms) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
 
-    DWORD tv = (DWORD)(timeout_ms > 0 ? timeout_ms : 600);
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    arc_set_rcvtimeo(s, timeout_ms);
 
     struct sockaddr_in loc;
     memset(&loc, 0, sizeof(loc));
@@ -106,8 +164,8 @@ static int arc_transact(SOCKET s,
 
     for (int tries = 0; tries < 4; tries++) {
         struct sockaddr_in from;
-        int from_len = sizeof(from);
-        int r = recvfrom(s, (char *)resp_buf, resp_cap, 0, (struct sockaddr *)&from, &from_len);
+        arc_socklen_t from_len = (arc_socklen_t)sizeof(from);
+        int r = (int)recvfrom(s, (char *)resp_buf, (size_t)resp_cap, 0, (struct sockaddr *)&from, &from_len);
         if (r < 10) return -1;
         uint16_t r_seq = rd16be(resp_buf + 4);
         uint16_t r_op  = rd16be(resp_buf + 6);
@@ -119,6 +177,7 @@ static int arc_transact(SOCKET s,
     return -1;
 }
 
+#ifdef _WIN32
 static void get_appdata_file_wpath(const wchar_t *filename, wchar_t *out_wpath, size_t cap) {
     wchar_t appdata[MAX_PATH] = {0};
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) {
@@ -131,13 +190,51 @@ static void get_appdata_file_wpath(const wchar_t *filename, wchar_t *out_wpath, 
     }
 }
 
-static void resolve_backup_wpath(const char *custom_path, wchar_t *out_wpath, size_t cap) {
+static FILE *open_appdata_file(const char *ascii_name, const char *custom_path, const char *mode) {
+    wchar_t wpath[MAX_PATH] = {0}, wmode[16] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode, 16);
     if (custom_path && custom_path[0]) {
-        MultiByteToWideChar(CP_UTF8, 0, custom_path, -1, out_wpath, (int)cap);
+        MultiByteToWideChar(CP_UTF8, 0, custom_path, -1, wpath, MAX_PATH);
     } else {
-        get_appdata_file_wpath(L"dvs_route_backup.ini", out_wpath, cap);
+        wchar_t wname[128] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, ascii_name, -1, wname, 128);
+        get_appdata_file_wpath(wname, wpath, MAX_PATH);
     }
+    return _wfopen(wpath, wmode);
 }
+
+static void remove_appdata_file(const char *ascii_name) {
+    wchar_t wname[128] = {0}, wpath[MAX_PATH] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, ascii_name, -1, wname, 128);
+    get_appdata_file_wpath(wname, wpath, MAX_PATH);
+    DeleteFileW(wpath);
+}
+#else
+static void get_posix_cfg_dir(char *dir, size_t cap) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = "/tmp";
+    char base[512];
+    snprintf(base, sizeof(base), "%s/.config", home);
+    mkdir(base, 0755);
+    snprintf(dir, cap, "%s/aes67-virtual-asio", base);
+    mkdir(dir, 0755);
+}
+
+static FILE *open_appdata_file(const char *ascii_name, const char *custom_path, const char *mode) {
+    if (custom_path && custom_path[0]) return fopen(custom_path, mode);
+    char dir[512], path[640];
+    get_posix_cfg_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/%s", dir, ascii_name);
+    return fopen(path, mode);
+}
+
+static void remove_appdata_file(const char *ascii_name) {
+    char dir[512], path[640];
+    get_posix_cfg_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/%s", dir, ascii_name);
+    unlink(path);
+}
+#endif
 
 static void save_watchdog_profile(const Aes67ArcDevice *dev, const int *rx_to_local_ch) {
     if (!dev || dev->rx_count <= 0 || !rx_to_local_ch) return;
@@ -145,13 +242,11 @@ static void save_watchdog_profile(const Aes67ArcDevice *dev, const int *rx_to_lo
     for (int i = 0; i < dev->rx_count; i++) {
         if (rx_to_local_ch[i] > 0) { any_aes67 = 1; break; }
     }
-    wchar_t wpath[MAX_PATH] = {0};
-    get_appdata_file_wpath(L"auto_route_binding.ini", wpath, MAX_PATH);
     if (!any_aes67) {
-        DeleteFileW(wpath);
+        remove_appdata_file("auto_route_binding.ini");
         return;
     }
-    FILE *fp = _wfopen(wpath, L"wb");
+    FILE *fp = open_appdata_file("auto_route_binding.ini", NULL, "wb");
     if (!fp) return;
     fprintf(fp, "[AutoBinding]\r\n");
     fprintf(fp, "active=1\r\n");
@@ -165,16 +260,12 @@ static void save_watchdog_profile(const Aes67ArcDevice *dev, const int *rx_to_lo
 }
 
 static void clear_watchdog_profile(void) {
-    wchar_t wpath[MAX_PATH] = {0};
-    get_appdata_file_wpath(L"auto_route_binding.ini", wpath, MAX_PATH);
-    DeleteFileW(wpath);
+    remove_appdata_file("auto_route_binding.ini");
 }
 
 static int load_watchdog_profile(char *out_ip, int ip_sz, uint16_t *out_port,
                                  int *out_rx_cnt, int *out_map) {
-    wchar_t wpath[MAX_PATH] = {0};
-    get_appdata_file_wpath(L"auto_route_binding.ini", wpath, MAX_PATH);
-    FILE *fp = _wfopen(wpath, L"rb");
+    FILE *fp = open_appdata_file("auto_route_binding.ini", NULL, "rb");
     if (!fp) return -1;
 
     int active = 0;
@@ -236,10 +327,8 @@ int aes67_arc_discover(const char *local_ip,
     /* Multi-decoder mDNS discovery for _netaudio-arc._udp.local */
     SOCKET ms = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (ms != INVALID_SOCKET) {
-        BOOL reuse = TRUE;
-        setsockopt(ms, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
-        DWORD tv = 200;
-        setsockopt(ms, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+        arc_set_reuse(ms);
+        arc_set_rcvtimeo(ms, 200);
 
         struct sockaddr_in bind_addr;
         memset(&bind_addr, 0, sizeof(bind_addr));
@@ -274,8 +363,8 @@ int aes67_arc_discover(const char *local_ip,
             uint8_t mbuf[2048];
             for (int k = 0; k < 12 && num_cands < AES67_ARC_MAX_DEVICES; k++) {
                 struct sockaddr_in from;
-                int flen = sizeof(from);
-                int r = recvfrom(ms, (char *)mbuf, sizeof(mbuf), 0, (struct sockaddr *)&from, &flen);
+                arc_socklen_t flen = (arc_socklen_t)sizeof(from);
+                int r = (int)recvfrom(ms, (char *)mbuf, sizeof(mbuf), 0, (struct sockaddr *)&from, &flen);
                 if (r <= 12) break;
                 int has_arc = 0;
                 for (int i = 12; i + 13 < r; i++) {
@@ -330,7 +419,7 @@ int aes67_arc_query_device(const char *local_ip,
 
     uint8_t rbuf[4096];
     uint16_t res_code = 0;
-    uint16_t seq = (uint16_t)(GetTickCount() & 0x7FFFu) | 0x1000u;
+    uint16_t seq = (uint16_t)(arc_tick_ms() & 0x7FFFu) | 0x1000u;
 
     /* 1. Negotiate ARC protocol version via 0x1003 (Device Info) */
     static const uint16_t protos[] = {0x2729, 0x27FF, 0x2809};
@@ -545,7 +634,7 @@ int aes67_arc_set_hardware_latency(const char *local_ip,
     SOCKET s = open_arc_socket(local_ip, 600);
     if (s == INVALID_SOCKET) return -1;
 
-    uint16_t seq = (uint16_t)(GetTickCount() & 0x7FFFu) | 0x4400u;
+    uint16_t seq = (uint16_t)(arc_tick_ms() & 0x7FFFu) | 0x4400u;
     uint16_t proto = dev->proto_id ? dev->proto_id : 0x2729;
     if (proto > 0x2809) proto = 0x2809;
 
@@ -614,7 +703,7 @@ int aes67_conmon_enable_aes67(const char *local_ip,
     SOCKET s = open_arc_socket(local_ip, 300);
     if (s == INVALID_SOCKET) return -1;
 
-    uint16_t seq = (uint16_t)((GetTickCount() & 0x7FFEu) + 1u);
+    uint16_t seq = (uint16_t)((arc_tick_ms() & 0x7FFEu) + 1u);
     uint8_t tail_aes67[10] = {
         0x10, 0x06, 0x00, 0x00, 0x00, 0x64,
         0x00, 0x01, 0x00, (uint8_t)(enable ? 1 : 0)
@@ -622,7 +711,7 @@ int aes67_conmon_enable_aes67(const char *local_ip,
     send_conmon_settings(s, local_ip, target_ip, seq, mac, 0x34, tail_aes67, 10);
 
     if (reboot_now) {
-        Sleep(80);
+        arc_sleep_ms(80);
         uint8_t tail_reboot[10] = {
             0x00, 0x90, 0x00, 0x00, 0x00, 0x64,
             0x00, 0x01, 0x00, 0x00
@@ -643,6 +732,9 @@ int aes67_export_sdp_files(const char *local_ip,
                            int dir_sz) {
     if (!flows || num_flows <= 0 || !local_ip || !local_ip[0]) return 0;
 
+    const char *use_gm = (gm_id_str && gm_id_str[0]) ? gm_id_str : "00-00-00-FF-FE-00-00-00";
+    int written = 0;
+#ifdef _WIN32
     wchar_t exe_dir[MAX_PATH] = {0};
     GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
     wchar_t *sl = wcsrchr(exe_dir, L'\\');
@@ -656,14 +748,20 @@ int aes67_export_sdp_files(const char *local_ip,
         WideCharToMultiByte(CP_UTF8, 0, sdp_dir, -1, out_dir_used, dir_sz, NULL, NULL);
         out_dir_used[dir_sz - 1] = '\0';
     }
-
-    const char *use_gm = (gm_id_str && gm_id_str[0]) ? gm_id_str : "00-00-00-FF-FE-00-00-00";
-    int written = 0;
+#else
+    char cfg_dir[512], sdp_dir[576];
+    get_posix_cfg_dir(cfg_dir, sizeof(cfg_dir));
+    snprintf(sdp_dir, sizeof(sdp_dir), "%s/SDP_Exports", cfg_dir);
+    mkdir(sdp_dir, 0755);
+    if (out_dir_used && dir_sz > 0) {
+        snprintf(out_dir_used, (size_t)dir_sz, "%s", sdp_dir);
+    }
+#endif
 
     for (int f = 0; f < num_flows; f++) {
         const Aes67SapFlow *fl = &flows[f];
         const char *ptime_str = (fl->ptime_us == 250) ? "0.25" : ((fl->ptime_us == 125) ? "0.125" : "1");
-
+#ifdef _WIN32
         wchar_t wname[128] = {0};
         MultiByteToWideChar(CP_UTF8, 0, fl->stream_name, -1, wname, 120);
         for (int i = 0; wname[i]; i++) {
@@ -671,8 +769,17 @@ int aes67_export_sdp_files(const char *local_ip,
         }
         wchar_t fpath[MAX_PATH] = {0};
         _snwprintf(fpath, MAX_PATH, L"%ls\\%ls.sdp", sdp_dir, wname);
-
         FILE *fp = _wfopen(fpath, L"wb");
+#else
+        char sname[128];
+        snprintf(sname, sizeof(sname), "%.120s", fl->stream_name);
+        for (int i = 0; sname[i]; i++) {
+            if (strchr("\\/:*?\"<>|", sname[i])) sname[i] = '_';
+        }
+        char fpath[720];
+        snprintf(fpath, sizeof(fpath), "%s/%s.sdp", sdp_dir, sname);
+        FILE *fp = fopen(fpath, "wb");
+#endif
         if (!fp) continue;
         fprintf(fp,
             "v=0\r\n"
@@ -844,10 +951,7 @@ static int send_3201_external_flow(SOCKET s,
 
 int aes67_arc_save_backup(const Aes67ArcDevice *dev, const char *custom_path) {
     if (!dev || dev->rx_count <= 0) return -1;
-    wchar_t wpath[MAX_PATH] = {0};
-    resolve_backup_wpath(custom_path, wpath, MAX_PATH);
-
-    FILE *fp = _wfopen(wpath, L"wb");
+    FILE *fp = open_appdata_file("dvs_route_backup.ini", custom_path, "wb");
     if (!fp) return -1;
 
     fprintf(fp, "[DecoderBackup]\r\n");
@@ -876,9 +980,7 @@ int aes67_arc_save_backup(const Aes67ArcDevice *dev, const char *custom_path) {
 }
 
 int aes67_arc_has_backup(const char *custom_path, char *summary_out, int summary_sz) {
-    wchar_t wpath[MAX_PATH] = {0};
-    resolve_backup_wpath(custom_path, wpath, MAX_PATH);
-    FILE *fp = _wfopen(wpath, L"rb");
+    FILE *fp = open_appdata_file("dvs_route_backup.ini", custom_path, "rb");
     if (!fp) {
         if (summary_out && summary_sz > 0) summary_out[0] = '\0';
         return 0;
@@ -942,7 +1044,7 @@ int aes67_arc_apply_local_routing(const char *local_ip,
         return -1;
     }
 
-    uint16_t seq = (uint16_t)(GetTickCount() & 0x7FFFu) | 0x2000u;
+    uint16_t seq = (uint16_t)(arc_tick_ms() & 0x7FFFu) | 0x2000u;
     uint16_t proto = dev->proto_id ? dev->proto_id : 0x2729;
 
     uint16_t step1_ids[AES67_ARC_MAX_RX];
@@ -967,7 +1069,7 @@ int aes67_arc_apply_local_routing(const char *local_ip,
         return -1;
     }
 
-    Sleep(30);
+    arc_sleep_ms(30);
 
     for (int f = 0; f < num_local_flows; f++) {
         uint16_t f_rx_ids[AES67_ARC_MAX_RX];
@@ -994,7 +1096,7 @@ int aes67_arc_apply_local_routing(const char *local_ip,
                     snprintf(err_buf, (size_t)err_sz, "写入 AES67 组播流 #%d (%s) 订阅失败 (0x3201)", f + 1, local_flows[f].mcast_ip);
                 return -1;
             }
-            Sleep(15);
+            arc_sleep_ms(15);
         }
     }
 
@@ -1022,7 +1124,7 @@ int aes67_arc_rename_rx_channel(const char *local_ip,
     wr16be(pay + 4, 0x0014);
     memcpy(pay + 10, new_utf8_name, (size_t)slen + 1);
 
-    uint16_t seq = (uint16_t)(GetTickCount() & 0x7FFFu) | 0x3000u;
+    uint16_t seq = (uint16_t)(arc_tick_ms() & 0x7FFFu) | 0x3000u;
     uint16_t proto = dev->proto_id ? dev->proto_id : 0x2729;
     uint8_t rbuf[256];
     uint16_t res_code = 0;
@@ -1044,9 +1146,7 @@ int aes67_arc_restore_backup(const char *local_ip,
         if (err_buf && err_sz > 0) snprintf(err_buf, (size_t)err_sz, "解码器未连接");
         return -1;
     }
-    wchar_t wpath[MAX_PATH] = {0};
-    resolve_backup_wpath(custom_path, wpath, MAX_PATH);
-    FILE *fp = _wfopen(wpath, L"rb");
+    FILE *fp = open_appdata_file("dvs_route_backup.ini", custom_path, "rb");
     if (!fp) {
         if (err_buf && err_sz > 0) snprintf(err_buf, (size_t)err_sz, "未找到备份文件");
         return -1;
@@ -1098,7 +1198,7 @@ int aes67_arc_restore_backup(const char *local_ip,
         }
     }
 
-    uint16_t seq = (uint16_t)(GetTickCount() & 0x7FFFu) | 0x5000u;
+    uint16_t seq = (uint16_t)(arc_tick_ms() & 0x7FFFu) | 0x5000u;
     uint16_t proto = dev->proto_id ? dev->proto_id : 0x2729;
     int rc = send_3010_page(s, dev->ip, dev->arc_port, proto, &seq, dev->rx_count, rx_ids, use_chs, use_devs);
     closesocket(s);
@@ -1108,7 +1208,7 @@ int aes67_arc_restore_backup(const char *local_ip,
     }
 
     if (has_aes67 && local_flows && num_local_flows > 0) {
-        Sleep(25);
+        arc_sleep_ms(25);
         return aes67_arc_apply_local_routing(local_ip, dev, local_flows, num_local_flows,
                                              ch_per_flow, local_chs, err_buf, err_sz);
     }
@@ -1123,9 +1223,7 @@ void aes67_arc_build_inherited_map(const Aes67ArcDevice *dev,
     if (max_local_channels <= 0) max_local_channels = 16;
 
     int backup_ch[AES67_ARC_MAX_RX] = {0};
-    wchar_t wpath[MAX_PATH] = {0};
-    get_appdata_file_wpath(L"dvs_route_backup.ini", wpath, MAX_PATH);
-    FILE *fp = _wfopen(wpath, L"rb");
+    FILE *fp = open_appdata_file("dvs_route_backup.ini", NULL, "rb");
     if (fp) {
         int cur_idx = -1;
         char line[256];
@@ -1303,10 +1401,8 @@ uintptr_t aes67_hb_open_socket(const char *local_ip) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return (uintptr_t)INVALID_SOCKET;
 
-    BOOL reuse = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
-    u_long nonblock = 1;
-    ioctlsocket(s, FIONBIO, &nonblock);
+    arc_set_reuse(s);
+    arc_set_nonblock(s);
 
     struct sockaddr_in bind_addr;
     memset(&bind_addr, 0, sizeof(bind_addr));
@@ -1332,12 +1428,20 @@ uintptr_t aes67_hb_open_socket(const char *local_ip) {
 
 void aes67_hb_close_socket(uintptr_t sock) {
     SOCKET s = (SOCKET)sock;
+#ifdef _WIN32
     if (s != INVALID_SOCKET && s != 0) closesocket(s);
+#else
+    if (s != INVALID_SOCKET) closesocket(s);
+#endif
 }
 
 void aes67_hb_rejoin_multicast(uintptr_t sock, const char *local_ip) {
     SOCKET s = (SOCKET)sock;
+#ifdef _WIN32
     if (s == INVALID_SOCKET || s == 0) return;
+#else
+    if (s == INVALID_SOCKET) return;
+#endif
     struct ip_mreq mreq;
     memset(&mreq, 0, sizeof(mreq));
     inet_pton(AF_INET, "224.0.0.233", &mreq.imr_multiaddr);
@@ -1350,14 +1454,18 @@ void aes67_hb_rejoin_multicast(uintptr_t sock, const char *local_ip) {
 int aes67_hb_poll_socket(uintptr_t sock, const char *local_ip,
                          const char *prefer_ip, Aes67HwHeartbeat *out_hb) {
     SOCKET s = (SOCKET)sock;
+#ifdef _WIN32
     if (s == INVALID_SOCKET || s == 0 || !out_hb) return 0;
+#else
+    if (s == INVALID_SOCKET || !out_hb) return 0;
+#endif
 
     int got = 0;
     uint8_t pkt[2048];
     for (int loop = 0; loop < 8; loop++) {
         struct sockaddr_in from;
-        int flen = sizeof(from);
-        int r = recvfrom(s, (char *)pkt, sizeof(pkt), 0, (struct sockaddr *)&from, &flen);
+        arc_socklen_t flen = (arc_socklen_t)sizeof(from);
+        int r = (int)recvfrom(s, (char *)pkt, sizeof(pkt), 0, (struct sockaddr *)&from, &flen);
         if (r < 32) break;
         if (rd16be(pkt) != 0xFFFE) continue;
         if (memcmp(pkt + 16, "Audinate", 8) != 0) continue;

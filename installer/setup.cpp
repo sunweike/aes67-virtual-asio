@@ -35,7 +35,12 @@ using namespace Gdiplus;
 
 typedef LONG (NTAPI *PFN_RtlDecompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG);
 
-#define APP_VERSION_STR   L"3.7.0"
+#define APP_VERSION_STR   L"3.8.0"
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define NATIVE_ASIO_DLL   L"aes67_asio_arm64.dll"
+#else
+#define NATIVE_ASIO_DLL   L"aes67_asio_x64.dll"
+#endif
 #define IDR_PAYLOAD_RES   201
 #define IDC_EDT_INST_PATH 3001
 #define WM_INSTALL_STEP   (WM_APP + 10)
@@ -239,9 +244,9 @@ static bool perform_full_installation(const wchar_t *instDir, bool makeDesktop,
     if (notifyHwnd) PostMessageW(notifyHwnd, WM_INSTALL_STEP, 45, (LPARAM)L"正在解压核心程序与 64 位 ASIO 驱动到目标目录...");
     if (!extract_embedded_payload(instDir, errOut)) return false;
 
-    if (notifyHwnd) PostMessageW(notifyHwnd, WM_INSTALL_STEP, 75, (LPARAM)L"正在向 Windows 注册 64 位 AES67 Virtual ASIO 驱动...");
+    if (notifyHwnd) PostMessageW(notifyHwnd, WM_INSTALL_STEP, 75, (LPARAM)L"正在向 Windows 注册 64/32 位 AES67 Virtual ASIO 驱动...");
     wchar_t dllPath[MAX_PATH] = {0};
-    _snwprintf(dllPath, MAX_PATH, L"%ls\\aes67_asio_x64.dll", instDir);
+    _snwprintf(dllPath, MAX_PATH, L"%ls\\%ls", instDir, NATIVE_ASIO_DLL);
     wchar_t regArgs[MAX_PATH + 32];
     _snwprintf(regArgs, MAX_PATH + 32, L"/s \"%ls\"", dllPath);
 
@@ -262,6 +267,29 @@ static bool perform_full_installation(const wchar_t *instDir, bool makeDesktop,
     if (exitCode != 0) {
         errOut = L"ASIO 驱动注册返回非零状态码";
         return false;
+    }
+
+    /* Also register 32-bit WOW64 ASIO COM driver if bundled (for 32-bit Foobar2000 / DAWs) */
+    wchar_t dll86Path[MAX_PATH] = {0};
+    _snwprintf(dll86Path, MAX_PATH, L"%ls\\aes67_asio_x86.dll", instDir);
+    if (GetFileAttributesW(dll86Path) != INVALID_FILE_ATTRIBUTES) {
+        wchar_t winDir[MAX_PATH] = {0}, reg32Exe[MAX_PATH] = {0}, reg32Args[MAX_PATH + 32] = {0};
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            _snwprintf(reg32Exe, MAX_PATH, L"%ls\\SysWOW64\\regsvr32.exe", winDir);
+            if (GetFileAttributesW(reg32Exe) != INVALID_FILE_ATTRIBUTES) {
+                _snwprintf(reg32Args, MAX_PATH + 32, L"/s \"%ls\"", dll86Path);
+                SHELLEXECUTEINFOW s32 = {};
+                s32.cbSize = sizeof(s32);
+                s32.fMask = SEE_MASK_NOCLOSEPROCESS;
+                s32.lpFile = reg32Exe;
+                s32.lpParameters = reg32Args;
+                s32.nShow = SW_HIDE;
+                if (ShellExecuteExW(&s32) && s32.hProcess) {
+                    WaitForSingleObject(s32.hProcess, 5000);
+                    CloseHandle(s32.hProcess);
+                }
+            }
+        }
     }
 
     if (notifyHwnd) PostMessageW(notifyHwnd, WM_INSTALL_STEP, 90, (LPARAM)L"正在创建快捷方式与系统应用卸载项...");
@@ -468,7 +496,7 @@ static void render_setup_ui(HDC dstDC, int cw, int ch) {
             fill_rr(g, RectF(x, y, SF(3.8f), h), SF(1.9f), brW);
         }
 
-        g.DrawString(L"AES67 虚拟声卡 Studio v3.7  ·  官方安装向导",
+        g.DrawString(L"AES67 虚拟声卡 Studio v3.8  ·  官方安装向导",
                      -1, &fTitle, PointF(SF(90), SF(25)), &brMain);
         g.DrawString(L"64 位无损虚拟 ASIO 驱动  ·  内置 Dante/AES67 路由中心  ·  32-bit 数字前级",
                      -1, &fSub, PointF(SF(90), SF(53)), &brCyan);
@@ -704,7 +732,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     int sy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
 
     g_hwnd = CreateWindowExW(0, wc.lpszClassName,
-                             L"AES67 虚拟声卡 Studio v3.7 安装程序",
+                             L"AES67 虚拟声卡 Studio v3.8 安装程序",
                              style, sx, sy, ww, wh, NULL, NULL, hInst, NULL);
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);

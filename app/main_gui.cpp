@@ -315,6 +315,12 @@ static void set_autorun_enabled(bool enable) {
     g_autorun_on = check_autorun_enabled();
 }
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define AES67_NATIVE_ASIO_DLL_NAME L"aes67_asio_arm64.dll"
+#else
+#define AES67_NATIVE_ASIO_DLL_NAME L"aes67_asio_x64.dll"
+#endif
+
 static void run_regsvr32_uac(bool unregister) {
     wchar_t dir[MAX_PATH] = {0};
     GetModuleFileNameW(NULL, dir, MAX_PATH);
@@ -322,9 +328,11 @@ static void run_regsvr32_uac(bool unregister) {
     if (slash) *(slash + 1) = L'\0';
 
     wchar_t dll[MAX_PATH] = {0};
-    _snwprintf(dll, MAX_PATH, L"%lsaes67_asio_x64.dll", dir);
+    _snwprintf(dll, MAX_PATH, L"%ls%ls", dir, AES67_NATIVE_ASIO_DLL_NAME);
     if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(g_hwnd, L"未找到同目录下的 aes67_asio_x64.dll！", L"AES67 虚拟声卡", MB_ICONERROR);
+        wchar_t msg[256];
+        _snwprintf(msg, 256, L"未找到同目录下的 %ls！", AES67_NATIVE_ASIO_DLL_NAME);
+        MessageBoxW(g_hwnd, msg, L"AES67 虚拟声卡", MB_ICONERROR);
         return;
     }
 
@@ -345,6 +353,30 @@ static void run_regsvr32_uac(bool unregister) {
         if (sei.hProcess) {
             WaitForSingleObject(sei.hProcess, 5000);
             CloseHandle(sei.hProcess);
+        }
+        /* Also register/unregister optional 32-bit WOW64 ASIO driver if bundled */
+        wchar_t dll86[MAX_PATH] = {0};
+        _snwprintf(dll86, MAX_PATH, L"%lsaes67_asio_x86.dll", dir);
+        if (GetFileAttributesW(dll86) != INVALID_FILE_ATTRIBUTES) {
+            wchar_t winDir[MAX_PATH] = {0}, reg32[MAX_PATH] = {0}, p32[MAX_PATH + 32] = {0};
+            if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+                _snwprintf(reg32, MAX_PATH, L"%ls\\SysWOW64\\regsvr32.exe", winDir);
+                if (GetFileAttributesW(reg32) != INVALID_FILE_ATTRIBUTES) {
+                    _snwprintf(p32, MAX_PATH + 32, unregister ? L"/u /s \"%ls\"" : L"/s \"%ls\"", dll86);
+                    SHELLEXECUTEINFOW s32 = {};
+                    s32.cbSize = sizeof(s32);
+                    s32.fMask = SEE_MASK_NOCLOSEPROCESS;
+                    s32.hwnd = g_hwnd;
+                    s32.lpVerb = L"runas";
+                    s32.lpFile = reg32;
+                    s32.lpParameters = p32;
+                    s32.nShow = SW_HIDE;
+                    if (ShellExecuteExW(&s32) && s32.hProcess) {
+                        WaitForSingleObject(s32.hProcess, 5000);
+                        CloseHandle(s32.hProcess);
+                    }
+                }
+            }
         }
         g_asio_registered = check_asio_registered();
         if (!unregister && g_asio_registered) {

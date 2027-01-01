@@ -40,6 +40,7 @@ enum {
     AES67_TONE_PINK      = 2
 };
 
+#pragma pack(push, 8)
 typedef struct Aes67Shm {
     uint32_t magic;
     uint32_t version;
@@ -150,6 +151,7 @@ typedef struct Aes67Shm {
     /* Interleaved float32 PCM ringbuffer: 8192 * 64 * 4 = 2 MB */
     float ring[AES67VSC_RING_FRAMES * AES67VSC_MAX_CHANNELS];
 } Aes67Shm;
+#pragma pack(pop)
 
 #ifdef __cplusplus
 }

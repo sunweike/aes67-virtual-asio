@@ -76,21 +76,45 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
     stop_running_instances();
     Sleep(200);
 
-    /* Unregister 64-bit ASIO COM driver */
-    wchar_t dllPath[MAX_PATH] = {0};
-    _snwprintf(dllPath, MAX_PATH, L"%ls\\aes67_asio_x64.dll", instDir);
-    if (GetFileAttributesW(dllPath) != INVALID_FILE_ATTRIBUTES) {
-        wchar_t args[MAX_PATH + 32];
-        _snwprintf(args, MAX_PATH + 32, L"/u /s \"%ls\"", dllPath);
-        SHELLEXECUTEINFOW sei = {};
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-        sei.lpFile = L"regsvr32.exe";
-        sei.lpParameters = args;
-        sei.nShow = SW_HIDE;
-        if (ShellExecuteExW(&sei) && sei.hProcess) {
-            WaitForSingleObject(sei.hProcess, 4000);
-            CloseHandle(sei.hProcess);
+    /* Unregister 64-bit / ARM64 & optional 32-bit WOW64 ASIO COM drivers */
+    const wchar_t *asioDlls[] = { L"aes67_asio_x64.dll", L"aes67_asio_arm64.dll" };
+    for (size_t d = 0; d < 2; d++) {
+        wchar_t dllPath[MAX_PATH] = {0};
+        _snwprintf(dllPath, MAX_PATH, L"%ls\\%ls", instDir, asioDlls[d]);
+        if (GetFileAttributesW(dllPath) != INVALID_FILE_ATTRIBUTES) {
+            wchar_t args[MAX_PATH + 32];
+            _snwprintf(args, MAX_PATH + 32, L"/u /s \"%ls\"", dllPath);
+            SHELLEXECUTEINFOW sei = {};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpFile = L"regsvr32.exe";
+            sei.lpParameters = args;
+            sei.nShow = SW_HIDE;
+            if (ShellExecuteExW(&sei) && sei.hProcess) {
+                WaitForSingleObject(sei.hProcess, 4000);
+                CloseHandle(sei.hProcess);
+            }
+        }
+    }
+    {
+        wchar_t dll86[MAX_PATH] = {0}, winDir[MAX_PATH] = {0}, reg32[MAX_PATH] = {0};
+        _snwprintf(dll86, MAX_PATH, L"%ls\\aes67_asio_x86.dll", instDir);
+        if (GetFileAttributesW(dll86) != INVALID_FILE_ATTRIBUTES && GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            _snwprintf(reg32, MAX_PATH, L"%ls\\SysWOW64\\regsvr32.exe", winDir);
+            if (GetFileAttributesW(reg32) != INVALID_FILE_ATTRIBUTES) {
+                wchar_t args[MAX_PATH + 32];
+                _snwprintf(args, MAX_PATH + 32, L"/u /s \"%ls\"", dll86);
+                SHELLEXECUTEINFOW s32 = {};
+                s32.cbSize = sizeof(s32);
+                s32.fMask = SEE_MASK_NOCLOSEPROCESS;
+                s32.lpFile = reg32;
+                s32.lpParameters = args;
+                s32.nShow = SW_HIDE;
+                if (ShellExecuteExW(&s32) && s32.hProcess) {
+                    WaitForSingleObject(s32.hProcess, 4000);
+                    CloseHandle(s32.hProcess);
+                }
+            }
         }
     }
 
@@ -114,6 +138,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
     const wchar_t *files[] = {
         L"AES67VirtualSoundcard.exe",
         L"aes67_asio_x64.dll",
+        L"aes67_asio_arm64.dll",
+        L"aes67_asio_x86.dll",
         L"register_asio_admin.bat",
         L"unregister_asio_admin.bat",
         L"README.md",

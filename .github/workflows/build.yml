@@ -1,4 +1,4 @@
-name: Build Windows x64 Release
+name: Build Multi-Platform Releases (Windows / macOS / Linux)
 
 on:
   push:
@@ -6,9 +6,14 @@ on:
     tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  windows-x64:
+    name: Windows x64 (+ 32-bit WOW64 ASIO)
     runs-on: windows-latest
     defaults:
       run:
@@ -16,30 +21,129 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup MSYS2 UCRT64
+      - name: Setup MSYS2 (UCRT64 + MINGW32)
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
+          path-type: inherit
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-i686-gcc
+            mingw-w64-i686-binutils
 
-      - name: Build Studio EXE & 64-bit ASIO Driver
+      - name: Build Windows x64 Setup EXE & Portable ZIP
         run: |
-          $msysRoot = (Split-Path -Parent (Split-Path -Parent (Get-Command gcc.exe).Source))
-          $env:VISION_MSYS2_ROOT = $msysRoot
-          & .\tools\build.ps1
+          & .\tools\build.ps1 -Arch x64 -Version 3.8.0
 
-      - name: Upload Release Artifacts
+      - name: Upload Windows x64 Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AES67-Virtual-Soundcard-Studio-win64
+          name: pkg-windows-x64
           path: |
-            dist/AES67-Virtual-Soundcard-Studio-Setup-x64.exe
-            dist/AES67VirtualSoundcard.exe
-            dist/aes67_asio_x64.dll
-            dist/register_asio_admin.bat
-            dist/unregister_asio_admin.bat
-            README.md
-            LICENSE
+            dist/AES67-Virtual-Soundcard-Studio-Setup-v3.8.0-win-x64.exe
+            dist/AES67-Virtual-Soundcard-Studio-Portable-v3.8.0-win-x64.zip
+
+  windows-arm64:
+    name: Windows ARM64 (Snapdragon X / Win11 ARM)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (CLANGARM64 + Host UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          path-type: inherit
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-clang-aarch64-clang
+
+      - name: Build Windows ARM64 Setup EXE & Portable ZIP
+        run: |
+          & .\tools\build.ps1 -Arch arm64 -Version 3.8.0
+
+      - name: Upload Windows ARM64 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-arm64
+          path: |
+            dist/AES67-Virtual-Soundcard-Studio-Setup-v3.8.0-win-arm64.exe
+            dist/AES67-Virtual-Soundcard-Studio-Portable-v3.8.0-win-arm64.zip
+
+  macos-universal:
+    name: macOS Universal2 (Apple Silicon + Intel .pkg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & Self-Test macOS Universal2 CoreAudio Driver & .pkg Installer
+        run: |
+          chmod +x macos/build_macos_pkg.sh
+          ./macos/build_macos_pkg.sh 3.8.0
+
+      - name: Upload macOS Universal2 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: |
+            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-macos-universal.pkg
+            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-macos-universal.tar.gz
+
+  linux-multiarch:
+    name: Linux x86_64 & ARM64 (.deb + .tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM64 Cross-Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu file
+
+      - name: Build & Self-Test Linux amd64 & arm64 Packages
+        run: |
+          chmod +x linux/build_linux_packages.sh linux/aes67-pipewire-bridge.sh
+          ./linux/build_linux_packages.sh amd64 3.8.0
+          ./linux/build_linux_packages.sh arm64 3.8.0
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-multiarch
+          path: |
+            dist/aes67-virtual-soundcard_3.8.0_linux_amd64.deb
+            dist/aes67-virtual-soundcard_3.8.0_linux_arm64.deb
+            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-linux-x86_64.tar.gz
+            dist/AES67-Virtual-Soundcard-Studio-v3.8.0-linux-arm64.tar.gz
+
+  publish-release:
+    name: Publish All-Platform GitHub Release
+    needs: [ windows-x64, windows-arm64, macos-universal, linux-multiarch ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Built Platform Packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-pkgs
+          merge-multiple: true
+
+      - name: Generate SHA256 Checksums
+        run: |
+          cd release-pkgs
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "AES67 虚拟声卡 Studio ${{ github.ref_name }} (Windows x64/x86/ARM64 · macOS Universal · Linux amd64/arm64)"
+          generate_release_notes: true
+          files: release-pkgs/*

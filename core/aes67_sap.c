@@ -1,8 +1,18 @@
+#ifdef _WIN32
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -86,6 +96,6 @@ int aes67_sap_send(uintptr_t udp_sock,
     inet_pton(AF_INET, SAP_MCAST_ADDR, &dst.sin_addr);
 
     int total = (int)(8 + mime_len + (size_t)sdp_len);
-    int sent = sendto(s, (const char *)pkt, total, 0, (struct sockaddr *)&dst, sizeof(dst));
+    int sent = (int)sendto(s, (const char *)pkt, (size_t)total, 0, (struct sockaddr *)&dst, sizeof(dst));
     return (sent == total) ? 0 : -1;
 }
