@@ -1,0 +1,17 @@
+# Build intermediates & local compiled artifacts
+build/
+dist/
+SDP_Exports/
+
+# Local hardware backups & user-specific device state (never commit personal MAC/hostnames)
+config/
+*.ini
+route_cli_result.txt
+
+# OS / Editor files
+.vs/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
