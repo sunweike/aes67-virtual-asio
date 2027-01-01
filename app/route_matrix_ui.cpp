@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <gdiplus.h>
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +79,10 @@ static const int ROUTE_BASE_H = 688;
 
 static HINSTANCE          s_hInst = NULL;
 static int                s_dpi = 96;
+static float              s_uiScale = 1.0f;
+static float              s_extraW  = 0.0f;
+static float              s_extraH  = 0.0f;
+static int                s_curEditFontH = 0;
 static HWND               s_mainHwnd = NULL;
 static HWND               s_hwnd = NULL;
 static HICON              s_icon = NULL;
@@ -119,8 +124,21 @@ static RectF              s_popRect;
 static std::vector<RHitZone> s_popHits;
 static int                s_popHoverId = RWID_NONE;
 
-static inline int RS(int px) { return MulDiv(px, s_dpi, 96); }
-static inline REAL RSF(float px) { return (REAL)(px * (float)s_dpi / 96.0f); }
+static inline int RS(int px) { return (int)lroundf((float)px * s_uiScale); }
+static inline REAL RSF(float px) { return (REAL)(px * s_uiScale); }
+
+static void update_route_ui_scale(int clientW, int clientH) {
+    if (clientW <= 0 || clientH <= 0) return;
+    float sx = (float)clientW / (float)ROUTE_BASE_W;
+    float sy = (float)clientH / (float)ROUTE_BASE_H;
+    float sc = (sx < sy) ? sx : sy;
+    if (sc < 0.45f) sc = 0.45f;
+    s_uiScale = sc;
+    s_extraW = ((float)clientW / sc) - (float)ROUTE_BASE_W;
+    s_extraH = ((float)clientH / sc) - (float)ROUTE_BASE_H;
+    if (s_extraW < 0.0f) s_extraW = 0.0f;
+    if (s_extraH < 0.0f) s_extraH = 0.0f;
+}
 
 static std::wstring r_u8_to_w(const char *s) {
     if (!s || !s[0]) return L"";
@@ -295,6 +313,7 @@ void route_ui_init(HINSTANCE hInst, int dpi, HWND mainHwnd,
                    Aes67Engine *engine, const Aes67Config *cfg_ptr, HICON icon) {
     s_hInst = hInst;
     s_dpi = (dpi >= 96) ? dpi : 96;
+    s_uiScale = (float)s_dpi / 96.0f;
     s_mainHwnd = mainHwnd;
     s_engine = engine;
     s_cfg = cfg_ptr;
@@ -310,7 +329,8 @@ void route_ui_init(HINSTANCE hInst, int dpi, HWND mainHwnd,
     for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++)
         s_pcSpeakerLabel[c][0] = L'\0';
 
-    s_fontEdit = CreateFontW(-RS(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+    s_curEditFontH = -RS(12);
+    s_fontEdit = CreateFontW(s_curEditFontH, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                              0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     s_brEditBg = CreateSolidBrush(RGB(22, 32, 50));
 }
@@ -731,8 +751,10 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
         g.DrawString(L"解码器内置路由与硬件配置中心  ·  免安装 Dante Controller",
                      -1, &fTitle, PointF(RSF(28), RSF(19)), &brTextMain);
 
-        /* Multi-decoder selector pill */
-        RectF devRc(RSF(28), RSF(46), RSF(488), RSF(28));
+        /* Multi-decoder selector pill (stretches smoothly across extra horizontal width) */
+        const float rew = s_extraW;
+        const float reh = s_extraH;
+        RectF devRc(RSF(28), RSF(46), RSF(488.0f + rew), RSF(28));
         bool devHov = (s_popMode == 0 && s_hoverId == RBTN_DEV_SWITCH) || (s_popMode == 2);
         SolidBrush brDev(devHov ? Color(255, 26, 40, 64) : Color(255, 22, 32, 50));
         Pen penDev((s_popMode == 2) ? Color(255, 56, 189, 248) : Color(255, 42, 58, 86), 1.0f);
@@ -841,7 +863,7 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
         int totalPages = (s_uiDev.rx_count > 16) ? ((s_uiDev.rx_count + 15) / 16) : 1;
         if (totalPages > 1) {
             const wchar_t *plbls[] = {L"1-16", L"17-32", L"33-48", L"49-64"};
-            REAL px = RSF(792);
+            REAL px = RSF(792.0f + rew);
             for (int p = 0; p < totalPages && p < 4; p++) {
                 bool act = (s_page == p);
                 draw_rbtn(g, fSmall, RBTN_PAGE_0 + p, RectF(px, RSF(99), RSF(29), RSF(26)),
@@ -896,25 +918,31 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
                      &wdR, &brGreen);
 
         /* =========================================================
-         * 3. 2-COLUMN 16-CHANNEL ROUTING MATRIX (y = 176..618)
+         * 3. 2-COLUMN 16-CHANNEL ROUTING MATRIX (y = 176..618+reh)
          * ========================================================= */
-        RectF rcMat(RSF(16), RSF(176), (REAL)clientW - RSF(32), RSF(444));
+        RectF rcMat(RSF(16), RSF(176), (REAL)clientW - RSF(32), RSF(444.0f + reh));
         r_fill_round(g, rcMat, RSF(12), brCard);
         r_draw_round(g, rcMat, RSF(12), penCard);
 
         REAL colW = (rcMat.Width - RSF(36)) * 0.5f;
         REAL colX[2] = { rcMat.X + RSF(12), rcMat.X + RSF(24) + colW };
+        float colExtra = rew * 0.5f;
+        float editLogicalW = 120.0f + colExtra * 0.45f;
+        float selLogicalX  = 184.0f + colExtra * 0.45f;
+        float selLogicalW  = 162.0f + colExtra * 0.55f;
+        float stLogicalX   = 352.0f + colExtra;
+        float rowStepLog   = 50.0f + (reh / 8.0f);
 
         for (int col = 0; col < 2; col++) {
             REAL cx = colX[col];
             g.DrawString(L"输出口",             -1, &fSmall, PointF(cx + RSF(6),   RSF(186)), &brCyan);
             g.DrawString(L"硬件通道名 (可编辑)", -1, &fSmall, PointF(cx + RSF(60),  RSF(186)), &brCyan);
-            g.DrawString(L"订阅音源通道",       -1, &fSmall, PointF(cx + RSF(188), RSF(186)), &brCyan);
-            g.DrawString(L"锁流状态",           -1, &fSmall, PointF(cx + RSF(358), RSF(186)), &brCyan);
+            g.DrawString(L"订阅音源通道",       -1, &fSmall, PointF(cx + RSF(selLogicalX + 4.0f), RSF(186)), &brCyan);
+            g.DrawString(L"锁流状态",           -1, &fSmall, PointF(cx + RSF(stLogicalX + 6.0f),  RSF(186)), &brCyan);
         }
 
         Pen divPen(Color(120, 34, 47, 68), 1.0f);
-        g.DrawLine(&divPen, rcMat.X + rcMat.Width * 0.5f, RSF(186), rcMat.X + rcMat.Width * 0.5f, RSF(608));
+        g.DrawLine(&divPen, rcMat.X + rcMat.Width * 0.5f, RSF(186), rcMat.X + rcMat.Width * 0.5f, RSF(608.0f + reh));
 
         HWND focused = GetFocus();
         SolidBrush brRowBg(Color(255, 13, 19, 30));
@@ -922,6 +950,7 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
         SolidBrush brEditPill(Color(255, 22, 32, 50));
         Pen        penEditIdle(Color(255, 42, 58, 86), 1.0f);
         Pen        penEditFocus(Color(255, 56, 189, 248), 1.5f);
+        (void)editLogicalW;
 
         for (int slot = 0; slot < 16; slot++) {
             int rxIdx = s_edits[slot].rxIdx;
@@ -930,7 +959,7 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
             int col = slot / 8;
             int row = slot % 8;
             REAL cx = colX[col];
-            REAL ry = RSF(208.0f + (float)row * 50.0f);
+            REAL ry = RSF(208.0f + (float)row * rowStepLog);
 
             RectF rowRc(cx, ry, colW, RSF(42));
             r_fill_round(g, rowRc, RSF(8), brRowBg);
@@ -952,7 +981,7 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
             }
 
             int selId = RSEL_ROW_BASE + rxIdx;
-            RectF selRc(cx + RSF(184), ry + RSF(7), RSF(162), RSF(28));
+            RectF selRc(cx + RSF(selLogicalX), ry + RSF(7), RSF(selLogicalW), RSF(28));
             bool isOpen = (s_popMode == 1 && s_popRxIdx == rxIdx);
             bool isHov  = (s_popMode == 0 && s_hoverId == selId) || isOpen;
 
@@ -994,7 +1023,7 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
             g.DrawLine(&chevPen, ax, ay + RSF(2.0f), ax + RSF(3.5f), ay - RSF(1.5f));
             s_hits.push_back({selId, selRc});
 
-            RectF stBadge(cx + RSF(352), ry + RSF(8), colW - RSF(358), RSF(26));
+            RectF stBadge(cx + RSF(stLogicalX), ry + RSF(8), colW - RSF(stLogicalX + 6.0f), RSF(26));
             Color bBg, bFg;
             const wchar_t *bLbl = L"○ 空闲";
             if (ch.is_external_aes67 && ch.rx_status == 0x0101) {
@@ -1019,14 +1048,14 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
         }
 
         /* =========================================================
-         * 4. BOTTOM STATUS & COMMIT BAR (y = 632..672)
+         * 4. BOTTOM STATUS & COMMIT BAR (y = 634+reh .. 670+reh)
          * ========================================================= */
-        RectF msgRc(RSF(20), RSF(634), (REAL)clientW - RSF(248), RSF(36));
+        RectF msgRc(RSF(20), RSF(634.0f + reh), (REAL)clientW - RSF(248), RSF(36));
         g.DrawString(s_statusMsg.c_str(), -1, &fUI, msgRc, &lsf,
                      s_statusOk ? &brGreen : &brAmber);
 
         draw_rbtn(g, fSec, RBTN_APPLY_HARDWARE,
-                  RectF((REAL)clientW - RSF(218), RSF(634), RSF(202), RSF(36)),
+                  RectF((REAL)clientW - RSF(218), RSF(634.0f + reh), RSF(202), RSF(36)),
                   s_dirty ? L"保存并写入解码器 *" : L"保存路由与名称到解码器",
                   s_dirty ? Color(255, 2, 132, 199) : Color(255, 14, 116, 144),
                   Color(255, 14, 165, 233),
@@ -1130,34 +1159,78 @@ static void render_route_window(HDC dstDC, int clientW, int clientH) {
     DeleteObject(memDC);
 }
 
-static void create_route_edits(HWND hwnd) {
+static void layout_route_edits(HWND hwnd) {
     RECT crc;
     GetClientRect(hwnd, &crc);
-    REAL matW = (REAL)(crc.right - crc.left) - RSF(32);
+    int cw = crc.right - crc.left;
+    int ch = crc.bottom - crc.top;
+    if (cw <= 0 || ch <= 0) return;
+
+    REAL matW = (REAL)cw - RSF(32);
     REAL colW = (matW - RSF(36)) * 0.5f;
     REAL colX[2] = { RSF(28), RSF(40) + colW };
+    float colExtra = s_extraW * 0.5f;
+    float editLogicalW = 120.0f + colExtra * 0.45f;
+    float rowStepLog = 50.0f + (s_extraH / 8.0f);
 
+    int wantFontH = -RS(12);
+    if (wantFontH > -8) wantFontH = -8;
+    if (wantFontH != s_curEditFontH) {
+        HFONT nf = CreateFontW(wantFontH, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                               0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+        if (nf) {
+            HFONT oldF = s_fontEdit;
+            s_fontEdit = nf;
+            s_curEditFontH = wantFontH;
+            for (int i = 0; i < 16; i++) {
+                if (s_edits[i].hwnd) SendMessageW(s_edits[i].hwnd, WM_SETFONT, (WPARAM)s_fontEdit, FALSE);
+            }
+            if (oldF) DeleteObject(oldF);
+        }
+    }
+
+    int editH = RS(18);
+    int padX  = RS(7);
+    HDWP hdwp = BeginDeferWindowPos(16);
     for (int slot = 0; slot < 16; slot++) {
         int col = slot / 8;
         int row = slot % 8;
         REAL px = colX[col] + RSF(58);
-        REAL py = RSF(208.0f + (float)row * 50.0f) + RSF(7);
-        REAL pw = RSF(120);
+        REAL py = RSF(208.0f + (float)row * rowStepLog) + RSF(7);
+        REAL pw = RSF(editLogicalW);
         REAL ph = RSF(28);
-
         s_edits[slot].pillRc = RectF(px, py, pw, ph);
-        s_edits[slot].rxIdx = -1;
+        if (s_edits[slot].hwnd) {
+            int ex = (int)lroundf(px) + padX;
+            int ew = (int)lroundf(pw) - padX * 2;
+            if (ew < 20) ew = 20;
+            int ey = (int)lroundf(py) + ((int)lroundf(ph) - editH) / 2 + 1;
+            if (hdwp) {
+                hdwp = DeferWindowPos(hdwp, s_edits[slot].hwnd, NULL,
+                                      ex, ey, ew, editH, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                MoveWindow(s_edits[slot].hwnd, ex, ey, ew, editH, FALSE);
+            }
+        }
+    }
+    if (hdwp) EndDeferWindowPos(hdwp);
+}
 
-        int editH = RS(18);
-        int editY = (int)py + ((int)ph - editH) / 2 + 1;
-        int padX  = RS(7);
+static void create_route_edits(HWND hwnd) {
+    RECT crc;
+    GetClientRect(hwnd, &crc);
+    update_route_ui_scale(crc.right - crc.left, crc.bottom - crc.top);
+
+    for (int slot = 0; slot < 16; slot++) {
+        s_edits[slot].rxIdx = -1;
         HWND hw = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-            (int)px + padX, editY, (int)pw - padX * 2, editH,
+            0, 0, 80, 18,
             hwnd, (HMENU)(uintptr_t)(IDC_REDIT_BASE + slot), s_hInst, NULL);
         SendMessageW(hw, WM_SETFONT, (WPARAM)s_fontEdit, TRUE);
         s_edits[slot].hwnd = hw;
     }
+    layout_route_edits(hwnd);
 }
 
 static void open_official_dc(HWND hwnd) {
@@ -1366,6 +1439,36 @@ static LRESULT CALLBACK route_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+        RECT mr = {0, 0, MulDiv(700, s_dpi, 96), MulDiv(510, s_dpi, 96)};
+        AdjustWindowRect(&mr, WS_OVERLAPPEDWINDOW, FALSE);
+        mmi->ptMinTrackSize.x = mr.right - mr.left;
+        mmi->ptMinTrackSize.y = mr.bottom - mr.top;
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        s_dpi = HIWORD(wParam);
+        if (s_dpi < 96) s_dpi = 96;
+        const RECT *sug = (const RECT *)lParam;
+        if (sug) {
+            SetWindowPos(hwnd, NULL, sug->left, sug->top,
+                         sug->right - sug->left, sug->bottom - sug->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
+
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) {
+            close_popover();
+            update_route_ui_scale(LOWORD(lParam), HIWORD(lParam));
+            layout_route_edits(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wParam;
@@ -1536,8 +1639,9 @@ void route_ui_show_window(HWND parent) {
         s_classReg = true;
     }
 
-    RECT wr = {0, 0, RS(ROUTE_BASE_W), RS(ROUTE_BASE_H)};
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    s_uiScale = (float)s_dpi / 96.0f;
+    RECT wr = {0, 0, MulDiv(ROUTE_BASE_W, s_dpi, 96), MulDiv(ROUTE_BASE_H, s_dpi, 96)};
+    DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     AdjustWindowRect(&wr, style, FALSE);
 
     int ww = wr.right - wr.left;

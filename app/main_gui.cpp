@@ -123,6 +123,10 @@ static HINSTANCE       g_hInst = NULL;
 static UINT            g_msgShow = 0;
 static ULONG_PTR       g_gdiplusToken = 0;
 static int             g_dpi = 96;
+static float           g_uiScale = 1.0f;
+static float           g_extraW  = 0.0f;
+static float           g_extraH  = 0.0f;
+static int             g_curEditFontH = 0;
 
 static NOTIFYICONDATAW g_nid;
 static bool            g_trayAdded = false;
@@ -185,8 +189,21 @@ static float    g_smoothDb[AES67VSC_MAX_CHANNELS];
 static float    g_peakHoldDb[AES67VSC_MAX_CHANNELS];
 static uint64_t g_peakHoldTick[AES67VSC_MAX_CHANNELS];
 
-static inline int S(int px) { return MulDiv(px, g_dpi, 96); }
-static inline REAL SF(float px) { return (REAL)(px * (float)g_dpi / 96.0f); }
+static inline int S(int px) { return (int)lroundf((float)px * g_uiScale); }
+static inline REAL SF(float px) { return (REAL)(px * g_uiScale); }
+
+static void update_main_ui_scale(int clientW, int clientH) {
+    if (clientW <= 0 || clientH <= 0) return;
+    float sx = (float)clientW / (float)BASE_W;
+    float sy = (float)clientH / (float)BASE_H;
+    float sc = (sx < sy) ? sx : sy;
+    if (sc < 0.45f) sc = 0.45f;
+    g_uiScale = sc;
+    g_extraW = ((float)clientW / sc) - (float)BASE_W;
+    g_extraH = ((float)clientH / sc) - (float)BASE_H;
+    if (g_extraW < 0.0f) g_extraW = 0.0f;
+    if (g_extraH < 0.0f) g_extraH = 0.0f;
+}
 
 static std::wstring utf8_to_wide(const char *s) {
     if (!s || !s[0]) return L"";
@@ -957,13 +974,15 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         /* =========================================================
          * 2. CONFIGURATION CARD (y = 96 .. 330)
          * ========================================================= */
+        const float ew = g_extraW;
+        const float eh = g_extraH;
         RectF rcCfg(SF(16), SF(96), (REAL)clientW - SF(32), SF(234));
         fill_round_rect(g, rcCfg, SF(12), brCard);
         draw_round_rect(g, rcCfg, SF(12), penCard);
 
         g.DrawString(L"网络与自定义多声道引擎配置", -1, &fSec, PointF(SF(30), SF(109)), &brAccentCyan);
 
-        g.DrawString(L"声道规格:", -1, &fSmall, PointF(SF(232), SF(111)), &brTextMuted);
+        g.DrawString(L"声道规格:", -1, &fSmall, PointF(SF(232.0f + ew), SF(111)), &brTextMuted);
         struct PresetItem { int id; int ch; const wchar_t *lbl; REAL w; };
         PresetItem presets[] = {
             {CPRESET_2,  2,  L"2.0",       42.0f},
@@ -976,7 +995,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             {CPRESET_32, 32, L"32ch",      46.0f},
             {CPRESET_64, 64, L"64ch",      46.0f}
         };
-        REAL px = SF(292);
+        REAL px = SF(292.0f + ew);
         for (int i = 0; i < 9; i++) {
             REAL pw = SF(presets[i].w);
             bool active = (g_cfg.num_channels == presets[i].ch);
@@ -995,9 +1014,9 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         /* Row 1: NIC Binding */
         g.DrawString(L"绑定网卡", -1, &fUI, PointF(SF(30), SF(145)), &brTextMuted);
         std::wstring nicText = format_nic_item(g_sel_nic);
-        draw_selector_pill(g, fUI, CDROP_NIC, RectF(SF(106), SF(140), SF(704), SF(28)), nicText.c_str());
+        draw_selector_pill(g, fUI, CDROP_NIC, RectF(SF(106), SF(140), SF(704.0f + ew), SF(28)), nicText.c_str());
         draw_pill_btn(g, fUI, CBTN_REFRESH_NIC,
-                      RectF(SF(820), SF(140), SF(88), SF(28)),
+                      RectF(SF(820.0f + ew), SF(140), SF(88), SF(28)),
                       L"刷新网卡", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
                       Color(255, 48, 66, 94), Color(255, 226, 232, 240), 7.0f);
 
@@ -1005,24 +1024,24 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         g.DrawString(L"通道数(1-64)", -1, &fUI, PointF(SF(30),  SF(183)), &brTextMuted);
         g.DrawString(L"每流通道",     -1, &fUI, PointF(SF(206), SF(183)), &brTextMuted);
         g.DrawString(L"采样率",       -1, &fUI, PointF(SF(354), SF(183)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_SR, RectF(SF(410), SF(178), SF(118), SF(28)), kSrItems[g_sel_sr]);
-        g.DrawString(L"发包间隔",     -1, &fUI, PointF(SF(548), SF(183)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_PTIME, RectF(SF(616), SF(178), SF(292), SF(28)), kPtimeItems[g_sel_ptime]);
+        draw_selector_pill(g, fUI, CDROP_SR, RectF(SF(410), SF(178), SF(118.0f + ew * 0.35f), SF(28)), kSrItems[g_sel_sr]);
+        g.DrawString(L"发包间隔",     -1, &fUI, PointF(SF(548.0f + ew * 0.35f), SF(183)), &brTextMuted);
+        draw_selector_pill(g, fUI, CDROP_PTIME, RectF(SF(616.0f + ew * 0.35f), SF(178), SF(292.0f + ew * 0.65f), SF(28)), kPtimeItems[g_sel_ptime]);
 
         /* Row 3: Stream Name, Multicast IP, Port, PTP Domain, Rx Latency */
         g.DrawString(L"流名称",       -1, &fUI, PointF(SF(30),  SF(221)), &brTextMuted);
-        g.DrawString(L"组播起始 IP",  -1, &fUI, PointF(SF(232), SF(221)), &brTextMuted);
-        g.DrawString(L"端口",         -1, &fUI, PointF(SF(460), SF(221)), &brTextMuted);
-        g.DrawString(L"PTP 域",       -1, &fUI, PointF(SF(580), SF(221)), &brTextMuted);
-        g.DrawString(L"解码延时",     -1, &fUI, PointF(SF(700), SF(221)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_RXLAT, RectF(SF(768), SF(216), SF(140), SF(28)), kRxLatItems[g_sel_rxlat]);
+        g.DrawString(L"组播起始 IP",  -1, &fUI, PointF(SF(232.0f + ew * 0.35f), SF(221)), &brTextMuted);
+        g.DrawString(L"端口",         -1, &fUI, PointF(SF(460.0f + ew * 0.70f), SF(221)), &brTextMuted);
+        g.DrawString(L"PTP 域",       -1, &fUI, PointF(SF(580.0f + ew * 0.70f), SF(221)), &brTextMuted);
+        g.DrawString(L"解码延时",     -1, &fUI, PointF(SF(700.0f + ew * 0.70f), SF(221)), &brTextMuted);
+        draw_selector_pill(g, fUI, CDROP_RXLAT, RectF(SF(768.0f + ew * 0.70f), SF(216), SF(140.0f + ew * 0.30f), SF(28)), kRxLatItems[g_sel_rxlat]);
 
         /* Row 4: Timing Mode, ASIO Buffer, ASIO Format */
         g.DrawString(L"实时调度",     -1, &fUI, PointF(SF(30),  SF(259)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_TIMING, RectF(SF(106), SF(254), SF(248), SF(28)), kTimingItems[g_sel_timing]);
-        g.DrawString(L"ASIO 缓冲(帧)",-1, &fUI, PointF(SF(374), SF(259)), &brTextMuted);
-        g.DrawString(L"ASIO 格式",    -1, &fUI, PointF(SF(566), SF(259)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_ASIOFMT, RectF(SF(642), SF(254), SF(266), SF(28)), kAsioFmtItems[g_sel_asiofmt]);
+        draw_selector_pill(g, fUI, CDROP_TIMING, RectF(SF(106), SF(254), SF(248.0f + ew * 0.50f), SF(28)), kTimingItems[g_sel_timing]);
+        g.DrawString(L"ASIO 缓冲(帧)",-1, &fUI, PointF(SF(374.0f + ew * 0.50f), SF(259)), &brTextMuted);
+        g.DrawString(L"ASIO 格式",    -1, &fUI, PointF(SF(566.0f + ew * 0.50f), SF(259)), &brTextMuted);
+        draw_selector_pill(g, fUI, CDROP_ASIOFMT, RectF(SF(642.0f + ew * 0.50f), SF(254), SF(266.0f + ew * 0.50f), SF(28)), kAsioFmtItems[g_sel_asiofmt]);
 
         /* Row 5: Daily-driver Switches + Reset / Save */
         draw_toggle_switch(g, fUI, CTOG_AUTORUN,      SF(28),  SF(296), g_autorun_on,                    L"开机自启",      SF(102));
@@ -1032,12 +1051,12 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         draw_toggle_switch(g, fUI, CTOG_SILENCE_GATE, SF(520), SF(296), g_cfg.silence_gate_enabled != 0, L"静音门(-96dB)", SF(142));
 
         draw_pill_btn(g, fUI, CBTN_RESET_STATS,
-                      RectF(SF(684), SF(292), SF(84), SF(28)),
+                      RectF(SF(684.0f + ew), SF(292), SF(84), SF(28)),
                       L"清零统计", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
                       Color(255, 48, 66, 94), Color(255, 203, 213, 225), 7.0f);
 
         draw_pill_btn(g, fBtn, CBTN_APPLY,
-                      RectF(SF(776), SF(292), SF(132), SF(28)),
+                      RectF(SF(776.0f + ew), SF(292), SF(132), SF(28)),
                       L"保存并应用设置", Color(255, 2, 132, 199), Color(255, 14, 165, 233),
                       Color(255, 56, 189, 248), Color(255, 255, 255, 255), 7.0f);
 
@@ -1231,7 +1250,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             if (volNorm < 0.0f) volNorm = 0.0f;
             if (volNorm > maxNorm) volNorm = maxNorm;
 
-            REAL trX = SF(30), trY = SF(534), trW = SF(312), trH = SF(8);
+            REAL trX = SF(30), trY = SF(534), trW = SF(312.0f + ew), trH = SF(8);
             g_volTrackRc = RectF(trX, SF(523), trW, SF(28));
 
             SolidBrush brTrBg(Color(255, 11, 16, 26));
@@ -1276,8 +1295,8 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             g.DrawEllipse(&penThumb, kx - SF(6.5f), ky - SF(6.5f), SF(13), SF(13));
             g_hits.push_back({CSLIDER_MASTER_VOL, g_volTrackRc});
 
-            /* Live dB + % Readout Badge (x = 362..482, w = 120) */
-            RectF rdRc(SF(362), SF(524), SF(120), SF(27));
+            /* Live dB + % Readout Badge (x = 362+ew..482+ew, w = 120) */
+            RectF rdRc(SF(362.0f + ew), SF(524), SF(120), SF(27));
             Color rdBg  = isMuted  ? Color(55, 190, 24, 60)
                         : (isDimmed ? Color(45, 217, 119, 6) : Color(255, 13, 20, 33));
             Color rdBrd = isMuted  ? Color(255, 244, 63, 94)
@@ -1304,7 +1323,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
 
             /* Mute & Dim -20dB pills */
             draw_pill_btn(g, fUI, CBTN_VOL_MUTE,
-                          RectF(SF(490), SF(524), SF(56), SF(27)),
+                          RectF(SF(490.0f + ew), SF(524), SF(56), SF(27)),
                           isMuted ? L"取消静" : L"静音",
                           isMuted ? Color(255, 190, 24, 60) : Color(255, 24, 34, 52),
                           isMuted ? Color(255, 225, 29, 72) : Color(255, 36, 51, 76),
@@ -1312,7 +1331,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                           Color(255, 248, 250, 252), 6.5f);
 
             draw_pill_btn(g, fUI, CBTN_VOL_DIM,
-                          RectF(SF(552), SF(524), SF(84), SF(27)),
+                          RectF(SF(552.0f + ew), SF(524), SF(84), SF(27)),
                           L"闪避 -20dB",
                           isDimmed ? Color(255, 180, 83, 9)  : Color(255, 24, 34, 52),
                           isDimmed ? Color(255, 217, 119, 6) : Color(255, 36, 51, 76),
@@ -1320,20 +1339,20 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                           Color(255, 241, 245, 249), 6.5f);
 
             /* Pure Power-Amp Safety Ceiling Lock */
-            g.DrawString(L"上限锁", -1, &fSmall, PointF(SF(645), SF(530)), &brTextMuted);
+            g.DrawString(L"上限锁", -1, &fSmall, PointF(SF(645.0f + ew), SF(530)), &brTextMuted);
             draw_selector_pill(g, fSmall, CDROP_VOL_MAX,
-                               RectF(SF(688), SF(524), SF(116), SF(27)),
+                               RectF(SF(688.0f + ew), SF(524), SF(116), SF(27)),
                                kVolMaxItems[g_sel_vol_max]);
 
             /* Sofa Remote / Multimedia Volume Keys Hook Toggle */
-            draw_toggle_switch(g, fSmall, CTOG_MEDIA_KEYS, SF(814), SF(528),
+            draw_toggle_switch(g, fSmall, CTOG_MEDIA_KEYS, SF(814.0f + ew), SF(528),
                                g_cfg.media_keys_enabled != 0, L"遥控音量", SF(100));
         }
 
         /* =========================================================
-         * 4. PRO STUDIO LED PEAK-HOLD METER BRIDGE (y = 568 .. 760)
+         * 4. PRO STUDIO LED PEAK-HOLD METER BRIDGE (y = 568 .. 760 + eh)
          * ========================================================= */
-        RectF rcM(SF(16), SF(568), (REAL)clientW - SF(32), SF(194));
+        RectF rcM(SF(16), SF(568), (REAL)clientW - SF(32), SF(194.0f + eh));
         fill_round_rect(g, rcM, SF(12), brCard);
         draw_round_rect(g, rcM, SF(12), penCard);
 
@@ -1517,18 +1536,20 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         }
 
         /* =========================================================
-         * 5. BOTTOM SPEAKER TEST & AUTO-TOUR BAR (y = 771 .. 803)
+         * 5. BOTTOM SPEAKER TEST & AUTO-TOUR BAR (y = 771+eh .. 803+eh)
          * ========================================================= */
-        g.DrawString(L"测试信号:", -1, &fUI, PointF(SF(20), SF(776)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_TONE_TYPE, RectF(SF(84), SF(771), SF(166), SF(28)),
+        REAL by = SF(771.0f + eh);
+        REAL bty = SF(776.0f + eh);
+        g.DrawString(L"测试信号:", -1, &fUI, PointF(SF(20), bty), &brTextMuted);
+        draw_selector_pill(g, fUI, CDROP_TONE_TYPE, RectF(SF(84), by, SF(166), SF(28)),
                            kToneTypeItems[g_sel_tone_type]);
 
-        g.DrawString(L"安全音量:", -1, &fUI, PointF(SF(262), SF(776)), &brTextMuted);
-        draw_selector_pill(g, fUI, CDROP_TONE_DB, RectF(SF(326), SF(771), SF(158), SF(28)),
+        g.DrawString(L"安全音量:", -1, &fUI, PointF(SF(262), bty), &brTextMuted);
+        draw_selector_pill(g, fUI, CDROP_TONE_DB, RectF(SF(326), by, SF(158), SF(28)),
                            kToneDbItems[g_sel_tone_db]);
 
         draw_pill_btn(g, fUI, CBTN_AUTO_TOUR,
-                      RectF(SF(496), SF(771), SF(110), SF(28)),
+                      RectF(SF(496), by, SF(110), SF(28)),
                       g_tour_active ? L"■ 停止巡检" : L"▶ 全通道巡检",
                       g_tour_active ? Color(255, 180, 83, 9)  : Color(255, 14, 116, 144),
                       g_tour_active ? Color(255, 217, 119, 6) : Color(255, 8, 145, 178),
@@ -1536,7 +1557,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                       Color(255, 255, 255, 255), 7.0f);
 
         draw_pill_btn(g, fUI, CBTN_STOP_TONE,
-                      RectF(SF(614), SF(771), SF(98), SF(28)),
+                      RectF(SF(614), by, SF(98), SF(28)),
                       L"静音 / 停止",
                       (activeToneCh >= 0 && !g_tour_active) ? Color(255, 190, 24, 60) : Color(255, 24, 34, 52),
                       (activeToneCh >= 0 && !g_tour_active) ? Color(255, 225, 29, 72) : Color(255, 36, 51, 76),
@@ -1545,7 +1566,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         StringFormat rsf;
         rsf.SetAlignment(StringAlignmentFar);
         rsf.SetLineAlignment(StringAlignmentCenter);
-        RectF tipRc(SF(718), SF(771), (REAL)clientW - SF(734), SF(28));
+        RectF tipRc(SF(718), by, (REAL)clientW - SF(734), SF(28));
         g.DrawString(L"关闭窗口将自动驻留托盘持续保活", -1, &fSmall, tipRc, &rsf, &brTextMuted);
 
         /* =========================================================
@@ -1601,6 +1622,55 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
     DeleteObject(memDC);
 }
 
+static void layout_edit_controls(void) {
+    if (g_editPills.size() < 7) return;
+    const float ew = g_extraW;
+    struct PillSpec { float x, y, w, h; } specs[7] = {
+        { 122.0f,               178.0f, 64.0f,                28.0f }, /* g_edtCh */
+        { 274.0f,               178.0f, 58.0f,                28.0f }, /* g_edtChFlow */
+        {  86.0f,               216.0f, 128.0f + ew * 0.35f,  28.0f }, /* g_edtStream */
+        { 318.0f + ew * 0.35f,  216.0f, 124.0f + ew * 0.35f,  28.0f }, /* g_edtMcast */
+        { 498.0f + ew * 0.70f,  216.0f, 64.0f,                28.0f }, /* g_edtPort */
+        { 634.0f + ew * 0.70f,  216.0f, 48.0f,                28.0f }, /* g_edtDomain */
+        { 472.0f + ew * 0.50f,  254.0f, 74.0f,                28.0f }  /* g_edtBuf */
+    };
+
+    int wantFontH = -S(13);
+    if (wantFontH > -8) wantFontH = -8;
+    if (wantFontH != g_curEditFontH) {
+        HFONT nf = CreateFontW(wantFontH, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                               0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+        if (nf) {
+            HFONT oldF = g_fontEdit;
+            g_fontEdit = nf;
+            g_curEditFontH = wantFontH;
+            for (size_t i = 0; i < g_editPills.size(); i++) {
+                SendMessageW(g_editPills[i].hwnd, WM_SETFONT, (WPARAM)g_fontEdit, FALSE);
+            }
+            if (oldF) DeleteObject(oldF);
+        }
+    }
+
+    int padX  = S(9);
+    int editH = S(18);
+    HDWP hdwp = BeginDeferWindowPos((int)g_editPills.size());
+    for (int i = 0; i < 7; i++) {
+        RectF prc(SF(specs[i].x), SF(specs[i].y), SF(specs[i].w), SF(specs[i].h));
+        g_editPills[(size_t)i].pillRc = prc;
+        int ex = (int)lroundf(prc.X) + padX;
+        int ew_px = (int)lroundf(prc.Width) - padX * 2;
+        if (ew_px < 16) ew_px = 16;
+        int ey = (int)lroundf(prc.Y) + ((int)lroundf(prc.Height) - editH) / 2 + 1;
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, g_editPills[(size_t)i].hwnd, NULL,
+                                  ex, ey, ew_px, editH, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            MoveWindow(g_editPills[(size_t)i].hwnd, ex, ey, ew_px, editH, FALSE);
+        }
+    }
+    if (hdwp) EndDeferWindowPos(hdwp);
+}
+
 /* Create a borderless inset EDIT window seated seamlessly inside a GDI+ rounded pill */
 static HWND make_pill_edit(HWND parent, int id, const wchar_t *txt,
                            int pillX, int pillY, int pillW, int pillH, DWORD extra = 0) {
@@ -1626,6 +1696,7 @@ static void create_controls(HWND hwnd) {
     g_edtPort   = make_pill_edit(hwnd, IDC_EDT_PORT,   L"5004",        498, 216, 64,  28, ES_NUMBER | ES_CENTER);
     g_edtDomain = make_pill_edit(hwnd, IDC_EDT_DOMAIN, L"0",           634, 216, 48,  28, ES_NUMBER | ES_CENTER);
     g_edtBuf    = make_pill_edit(hwnd, IDC_EDT_BUF,    L"240",         472, 254, 74,  28, ES_NUMBER | ES_CENTER);
+    layout_edit_controls();
 }
 
 static void add_tray_icon(HWND hwnd) {
@@ -1816,6 +1887,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR,    &txtCol, sizeof(txtCol));
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,  &brdCol, sizeof(brdCol));
 
+        RECT crc;
+        GetClientRect(hwnd, &crc);
+        update_main_ui_scale(crc.right - crc.left, crc.bottom - crc.top);
+
         create_controls(hwnd);
         sync_controls_from_cfg();
         aes67_engine_set_preamp(g_engine, g_cfg.master_vol_db, g_cfg.max_vol_db, g_cfg.master_mute, 0);
@@ -1836,6 +1911,38 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+        RECT mr = {0, 0, MulDiv(680, g_dpi, 96), MulDiv(585, g_dpi, 96)};
+        AdjustWindowRect(&mr, WS_OVERLAPPEDWINDOW, FALSE);
+        mmi->ptMinTrackSize.x = mr.right - mr.left;
+        mmi->ptMinTrackSize.y = mr.bottom - mr.top;
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        g_dpi = HIWORD(wParam);
+        if (g_dpi < 96) g_dpi = 96;
+        const RECT *sug = (const RECT *)lParam;
+        if (sug) {
+            SetWindowPos(hwnd, NULL, sug->left, sug->top,
+                         sug->right - sug->left, sug->bottom - sug->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
+
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) {
+            close_dropdown_overlay();
+            int cw = LOWORD(lParam);
+            int ch = HIWORD(lParam);
+            update_main_ui_scale(cw, ch);
+            layout_edit_controls();
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
 
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
@@ -2206,6 +2313,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     g_dpi = GetDeviceCaps(screenDC, LOGPIXELSX);
     if (g_dpi < 96) g_dpi = 96;
     ReleaseDC(NULL, screenDC);
+    g_uiScale = (float)g_dpi / 96.0f;
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
@@ -2231,7 +2339,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     g_iconWait   = create_status_icon(Color(255, 245, 158, 11), Color(255, 251, 191, 36));
     g_iconIdle   = create_status_icon(Color(255, 100, 116, 139), Color(255, 148, 163, 184));
 
-    g_fontEdit = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+    g_curEditFontH = -S(13);
+    g_fontEdit = CreateFontW(g_curEditFontH, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                              0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     g_brEditBg = CreateSolidBrush(RGB(22, 32, 50));
 
@@ -2245,8 +2354,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     wc.hIcon = g_iconLocked ? g_iconLocked : LoadIconW(NULL, IDI_APPLICATION);
     RegisterClassW(&wc);
 
-    RECT wr = {0, 0, S(BASE_W), S(BASE_H)};
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT wr = {0, 0, MulDiv(BASE_W, g_dpi, 96), MulDiv(BASE_H, g_dpi, 96)};
+    DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     AdjustWindowRect(&wr, style, FALSE);
 
     g_hwnd = CreateWindowW(wc.lpszClassName, L"AES67 虚拟声卡 Studio",
