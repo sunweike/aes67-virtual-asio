@@ -202,6 +202,7 @@ void aes67_config_defaults(Aes67Config *cfg) {
     cfg->master_vol_db = 0.0f;
     cfg->max_vol_db = 0.0f;
     cfg->master_mute = 0;
+    cfg->anticlip_enabled = 1;
     cfg->media_keys_enabled = 0;
     cfg->api_enabled = 1;
     cfg->api_port = 18670;
@@ -269,6 +270,7 @@ void aes67_config_sanitize(Aes67Config *cfg) {
     if (cfg->max_vol_db > 0.0f) cfg->max_vol_db = 0.0f;
     if (cfg->master_vol_db > cfg->max_vol_db) cfg->master_vol_db = cfg->max_vol_db;
     cfg->master_mute = cfg->master_mute ? 1 : 0;
+    cfg->anticlip_enabled = cfg->anticlip_enabled ? 1 : 0;
     cfg->media_keys_enabled = cfg->media_keys_enabled ? 1 : 0;
     cfg->api_enabled = cfg->api_enabled ? 1 : 0;
     if (cfg->api_port < 1024 || cfg->api_port > 65535) cfg->api_port = 18670;
@@ -336,6 +338,7 @@ int aes67_config_load(Aes67Config *cfg) {
         else if (strcmp(k, "master_vol_db") == 0) cfg->master_vol_db = (float)atof(v);
         else if (strcmp(k, "max_vol_db") == 0) cfg->max_vol_db = (float)atof(v);
         else if (strcmp(k, "master_mute") == 0) cfg->master_mute = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "anticlip_enabled") == 0) cfg->anticlip_enabled = atoi(v) ? 1 : 0;
         else if (strcmp(k, "media_keys_enabled") == 0) cfg->media_keys_enabled = atoi(v) ? 1 : 0;
         else if (strcmp(k, "api_enabled") == 0) cfg->api_enabled = atoi(v) ? 1 : 0;
         else if (strcmp(k, "api_port") == 0) cfg->api_port = atoi(v);
@@ -379,6 +382,7 @@ int aes67_config_save(const Aes67Config *cfg) {
         "master_vol_db=%.2f\n"
         "max_vol_db=%.2f\n"
         "master_mute=%d\n"
+        "anticlip_enabled=%d\n"
         "media_keys_enabled=%d\n"
         "api_enabled=%d\n"
         "api_port=%d\n",
@@ -388,7 +392,7 @@ int aes67_config_save(const Aes67Config *cfg) {
         cfg->dscp, cfg->timing_mode, cfg->asio_sample_fmt, cfg->dither_enabled,
         cfg->silence_gate_enabled, cfg->hw_watchdog_enabled,
         cfg->pin_tx_core, cfg->tx_offset_us, cfg->auto_start_engine, cfg->start_minimized,
-        cfg->master_vol_db, cfg->max_vol_db, cfg->master_mute,
+        cfg->master_vol_db, cfg->max_vol_db, cfg->master_mute, cfg->anticlip_enabled,
         cfg->media_keys_enabled, cfg->api_enabled, cfg->api_port);
     fclose(f);
     return 0;

@@ -48,7 +48,7 @@ static void write_endpoint_discovery_file(int port, int active) {
         "  \"port\": %d,\n"
         "  \"base_url\": \"http://127.0.0.1:%d/api/v1\",\n"
         "  \"pid\": %lu,\n"
-        "  \"shm_name\": \"Local\\\\AES67VSC_SHM_V5\"\n"
+        "  \"shm_name\": \"Local\\\\AES67VSC_SHM_V6\"\n"
         "}\n",
         port, port, (unsigned long)GetCurrentProcessId());
     fclose(fp);
@@ -120,10 +120,14 @@ static int build_volume_json(Aes67Shm *shm, char *buf, int cap) {
     float eff_db = shm->master_mute ? -120.0f : (v_db - (shm->master_dim ? 20.0f : 0.0f));
     return snprintf(buf, (size_t)cap,
         "{\"ok\":true,\"volume_db\":%.2f,\"volume_pct\":%.1f,\"max_volume_db\":%.2f,"
-        "\"max_volume_pct\":%.1f,\"effective_db\":%.2f,\"muted\":%s,\"dimmed\":%s}",
+        "\"max_volume_pct\":%.1f,\"effective_db\":%.2f,\"muted\":%s,\"dimmed\":%s,"
+        "\"anticlip_enabled\":%s,\"anticlip_hits\":%lld,\"anticlip_max_gr_db\":%.2f}",
         v_db, pct, m_db, max_pct, eff_db,
         shm->master_mute ? "true" : "false",
-        shm->master_dim ? "true" : "false");
+        shm->master_dim ? "true" : "false",
+        shm->anticlip_enabled ? "true" : "false",
+        (long long)shm->stat_anticlip_hits,
+        shm->anticlip_max_gr_db);
 }
 
 static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int cap) {
@@ -175,6 +179,10 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         "\"effective_db\":%.2f,"
         "\"muted\":%s,"
         "\"dimmed\":%s,"
+        "\"anticlip_enabled\":%s,"
+        "\"anticlip_cur_gr_db\":%.2f,"
+        "\"anticlip_max_gr_db\":%.2f,"
+        "\"anticlip_hits\":%lld,"
         "\"nic_name\":\"%s\","
         "\"nic_ip\":\"%s\","
         "\"ptp_locked\":%s,"
@@ -200,6 +208,10 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         v_db, pct, m_db, max_pct, eff_db,
         shm->master_mute ? "true" : "false",
         shm->master_dim ? "true" : "false",
+        shm->anticlip_enabled ? "true" : "false",
+        shm->anticlip_cur_gr_db,
+        shm->anticlip_max_gr_db,
+        (long long)shm->stat_anticlip_hits,
         nic_esc, shm->nic_ip,
         shm->ptp_locked ? "true" : "false",
         gm_esc,
@@ -347,6 +359,10 @@ static void handle_client_request(Aes67ApiServer *srv, SOCKET cs) {
         }
         if (extract_param_number(query, body, "dim", &val)) {
             dim = (val != 0.0f) ? 1 : 0;
+            changed = 1;
+        }
+        if (extract_param_number(query, body, "anticlip", &val)) {
+            shm->anticlip_enabled = (val != 0.0f) ? 1 : 0;
             changed = 1;
         }
 

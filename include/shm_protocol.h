@@ -7,12 +7,12 @@
 extern "C" {
 #endif
 
-#define AES67VSC_SHM_NAME          L"Local\\AES67VSC_SHM_V5"
-#define AES67VSC_TICK_EVENT_NAME   L"Local\\AES67VSC_TICK_V5"
+#define AES67VSC_SHM_NAME          L"Local\\AES67VSC_SHM_V6"
+#define AES67VSC_TICK_EVENT_NAME   L"Local\\AES67VSC_TICK_V6"
 #define AES67VSC_SHOW_MSG_NAME     L"AES67VSC_SHOW_WINDOW_MSG"
 
-#define AES67VSC_SHM_MAGIC         0x4145533Au /* 'AES:' */
-#define AES67VSC_SHM_VERSION       5u
+#define AES67VSC_SHM_MAGIC         0x4145533Bu /* 'AES;' */
+#define AES67VSC_SHM_VERSION       6u
 
 #define AES67VSC_MAX_CHANNELS      64
 #define AES67VSC_MAX_FLOWS         16
@@ -89,13 +89,17 @@ typedef struct Aes67Shm {
     volatile float   test_tone_gain_db;    /* clamped <= -20.0 dBFS */
     volatile int32_t reset_stats_req;      /* GUI sets 1 -> Engine resets stats */
 
-    /* ---- 32-bit Float Studio Digital Preamp & Pure Power-Amp Limiter (GUI / API <-> Engine) ---- */
-    volatile float   master_vol_db;        /* -80.0 .. 0.0 dB (-80 = silent, 0 = unity) */
-    volatile float   max_vol_db;           /* -36.0 .. 0.0 dB safety ceiling lock for pure power amps */
-    volatile int32_t master_mute;          /* 1 = muted (smooth 12ms cosine ramp to 0) */
-    volatile int32_t master_dim;           /* 1 = -20 dB instant dim */
-    volatile int32_t api_port;             /* Active local HTTP API port (default 18670 on 127.0.0.1) */
-    volatile uint32_t preamp_DirtySeq;     /* Incremented whenever API updates preamp so GUI syncs & persists */
+    /* ---- 32-bit Float Studio Digital Preamp, Lookahead Anti-Clip & Pure Power-Amp Limiter ---- */
+    volatile float    master_vol_db;        /* -80.0 .. 0.0 dB (-80 = silent, 0 = unity) */
+    volatile float    max_vol_db;           /* -36.0 .. 0.0 dB safety ceiling lock for pure power amps */
+    volatile int32_t  master_mute;          /* 1 = muted (smooth 12ms cosine ramp to 0) */
+    volatile int32_t  master_dim;           /* 1 = -20 dB instant dim */
+    volatile int32_t  anticlip_enabled;     /* 1 = 1.0ms lookahead channel-linked true anti-clip limiter */
+    volatile float    anticlip_cur_gr_db;   /* Current real-time gain reduction in dB (0.0 .. -30.0) */
+    volatile float    anticlip_max_gr_db;   /* Peak gain reduction applied since reset (0.0 .. -30.0) */
+    volatile int64_t  stat_anticlip_hits;   /* Count of over-0dBFS clipping events smoothly rescued */
+    volatile int32_t  api_port;             /* Active local HTTP API port (default 18670 on 127.0.0.1) */
+    volatile uint32_t preamp_DirtySeq;      /* Incremented whenever API updates preamp so GUI syncs & persists */
 
     /* ---- Live telemetry (Engine -> GUI) ---- */
     volatile int32_t ptp_locked;

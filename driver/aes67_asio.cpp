@@ -75,8 +75,10 @@ static inline float read_asio_sample_as_f32(const uint8_t *buf, long i, int fmt,
         if (nan_cnt) (*nan_cnt)++;
         return 0.0f;
     }
-    if (f > 1.0f) return 1.0f;
-    if (f < -1.0f) return -1.0f;
+    /* Preserve up to +30.1 dBFS (±32.0f) of unclipped 32-bit float headroom from VST3/Dirac/mpv
+     * so downstream Digital Preamp & Lookahead Anti-Clip Limiter can recover peaks cleanly without flat-topping! */
+    if (f > 32.0f)  return 32.0f;
+    if (f < -32.0f) return -32.0f;
     return f;
 }
 

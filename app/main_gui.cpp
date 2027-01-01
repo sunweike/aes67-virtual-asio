@@ -81,6 +81,7 @@ enum CanvasWidgetId {
     CTOG_PINCORE,
     CTOG_DITHER,
     CTOG_SILENCE_GATE,
+    CTOG_ANTICLIP,
     CTOG_MEDIA_KEYS,
     /* Universal Channel Layout Quick Presets */
     CPRESET_2,
@@ -1167,12 +1168,12 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                      (int)shm->packet_payload_bytes, (long long)shm->tx_packets_sent);
             g.DrawString(utf8_to_wide(s1).c_str(), -1, &fMono, PointF(rcC.X + SF(14), rcC.Y + SF(27)), &brTextMain);
 
-            char s2[200];
-            snprintf(s2, sizeof(s2), "%s (%s:%d)%s   |   欠载 %lld · 过载 %lld · 熔断 %lld",
+            char s2[220];
+            snprintf(s2, sizeof(s2), "%s (%s:%d)%s  |  欠载 %lld · 过载 %lld · 防削波护航 %lld",
                      shm->stream_names[0], shm->flow_ips[0], (int)shm->rtp_port,
                      (shm->num_flows > 1 ? " 等" : ""),
                      (long long)shm->stat_underruns, (long long)shm->stat_overruns,
-                     (long long)shm->stat_nan_guarded);
+                     (long long)shm->stat_anticlip_hits);
             bool clean = (shm->stat_underruns == 0 && shm->stat_overruns == 0);
             g.DrawString(utf8_to_wide(s2).c_str(), -1, &fSmall, PointF(rcC.X + SF(14), rcC.Y + SF(47)),
                          clean ? &brAccentGreen : &brAccentAmber);
@@ -1211,15 +1212,29 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         }
 
         /* =========================================================
-         * 3.5. 32-BIT FLOAT STUDIO DIGITAL PREAMP & LOCAL API CARD (y = 496 .. 558)
+         * 3.5. 32-BIT FLOAT STUDIO DIGITAL PREAMP & ANTI-CLIP CARD (y = 496 .. 558)
          * ========================================================= */
         RectF rcPre(SF(16), SF(496), (REAL)clientW - SF(32), SF(62));
         g_preampCardRc = rcPre;
         fill_round_rect(g, rcPre, SF(11), brCard);
         draw_round_rect(g, rcPre, SF(11), penCard);
 
-        g.DrawString(L"32-bit 无损数字前级总音量  ·  纯后级防炸箱保护", -1, &fSec,
-                     PointF(rcPre.X + SF(14), rcPre.Y + SF(7)), &brAccentCyan);
+        {
+            float curGr = shm ? shm->anticlip_cur_gr_db : 0.0f;
+            float maxGr = shm ? shm->anticlip_max_gr_db : 0.0f;
+            long long acHits = shm ? (long long)shm->stat_anticlip_hits : 0;
+            wchar_t preTitle[180];
+            if (curGr < -0.05f) {
+                _snwprintf(preTitle, 180, L"32-bit 无损数字前级  ·  ★ 前瞻防削波正在无损护航 (实时压限 %.1f dB)", curGr);
+                g.DrawString(preTitle, -1, &fSec, PointF(rcPre.X + SF(14), rcPre.Y + SF(7)), &brAccentAmber);
+            } else if (acHits > 0) {
+                _snwprintf(preTitle, 180, L"32-bit 无损数字前级  ·  前瞻防削波已护航 %lld 次 (最大压限 %.1f dB)", acHits, maxGr);
+                g.DrawString(preTitle, -1, &fSec, PointF(rcPre.X + SF(14), rcPre.Y + SF(7)), &brAccentCyan);
+            } else {
+                g.DrawString(L"32-bit 无损数字前级  ·  1ms 前瞻联动防削波 & 纯后级保护", -1, &fSec,
+                             PointF(rcPre.X + SF(14), rcPre.Y + SF(7)), &brAccentCyan);
+            }
+        }
 
         {
             int apiPort = aes67_api_get_port(g_api_srv);
@@ -1233,16 +1248,18 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             apiRsf.SetAlignment(StringAlignmentFar);
             apiRsf.SetLineAlignment(StringAlignmentCenter);
             g.DrawString(apiTxt, -1, &fSmall,
-                         RectF(rcPre.X + SF(410), rcPre.Y + SF(6), rcPre.Width - SF(424), SF(18)),
+                         RectF(rcPre.X + SF(430), rcPre.Y + SF(6), rcPre.Width - SF(444), SF(18)),
                          &apiRsf, (apiPort > 0) ? &brAccentGreen : &brTextMuted);
         }
 
-        /* Interactive Studio Fader Track (x = 30..352, w = 322) */
+        /* Interactive Studio Fader Track (x = 30..260+ew, w = 230+ew) */
         {
             float curVolDb = shm ? shm->master_vol_db : g_cfg.master_vol_db;
             float maxVolDb = shm ? shm->max_vol_db    : g_cfg.max_vol_db;
             bool  isMuted  = (shm ? shm->master_mute  : g_cfg.master_mute) != 0;
             bool  isDimmed = (shm ? shm->master_dim   : 0) != 0;
+            bool  acOn     = (shm ? shm->anticlip_enabled : g_cfg.anticlip_enabled) != 0;
+            float curGrDb  = shm ? shm->anticlip_cur_gr_db : 0.0f;
             if (curVolDb > maxVolDb) curVolDb = maxVolDb;
 
             float volNorm = aes67_vol_db_to_pct(curVolDb) * 0.01f;
@@ -1250,7 +1267,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             if (volNorm < 0.0f) volNorm = 0.0f;
             if (volNorm > maxNorm) volNorm = maxNorm;
 
-            REAL trX = SF(30), trY = SF(534), trW = SF(312.0f + ew), trH = SF(8);
+            REAL trX = SF(30), trY = SF(534), trW = SF(226.0f + ew), trH = SF(8);
             g_volTrackRc = RectF(trX, SF(523), trW, SF(28));
 
             SolidBrush brTrBg(Color(255, 11, 16, 26));
@@ -1295,14 +1312,15 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             g.DrawEllipse(&penThumb, kx - SF(6.5f), ky - SF(6.5f), SF(13), SF(13));
             g_hits.push_back({CSLIDER_MASTER_VOL, g_volTrackRc});
 
-            /* Live dB + % Readout Badge (x = 362+ew..482+ew, w = 120) */
-            RectF rdRc(SF(362.0f + ew), SF(524), SF(120), SF(27));
+            /* Live dB + % Readout Badge (x = 270+ew..386+ew, w = 116) */
+            bool grActive = (acOn && curGrDb < -0.1f && !isMuted);
+            RectF rdRc(SF(270.0f + ew), SF(524), SF(116), SF(27));
             Color rdBg  = isMuted  ? Color(55, 190, 24, 60)
-                        : (isDimmed ? Color(45, 217, 119, 6) : Color(255, 13, 20, 33));
+                        : ((isDimmed || grActive) ? Color(45, 217, 119, 6) : Color(255, 13, 20, 33));
             Color rdBrd = isMuted  ? Color(255, 244, 63, 94)
-                        : (isDimmed ? Color(255, 245, 158, 11) : Color(255, 38, 54, 80));
+                        : ((isDimmed || grActive) ? Color(255, 245, 158, 11) : Color(255, 38, 54, 80));
             Color rdFg  = isMuted  ? Color(255, 253, 164, 175)
-                        : (isDimmed ? Color(255, 253, 224, 71) : Color(255, 52, 211, 153));
+                        : ((isDimmed || grActive) ? Color(255, 253, 224, 71) : Color(255, 52, 211, 153));
             SolidBrush brRdBg(rdBg), brRdFg(rdFg);
             Pen penRd(rdBrd, 1.0f);
             fill_round_rect(g, rdRc, SF(6.5f), brRdBg);
@@ -1311,6 +1329,8 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             wchar_t rdTxt[48];
             if (isMuted || curVolDb <= -79.9f) {
                 wcscpy(rdTxt, L"已静音 MUTE");
+            } else if (grActive) {
+                _snwprintf(rdTxt, 48, L"防削波 %.1fdB", curGrDb);
             } else if (isDimmed) {
                 _snwprintf(rdTxt, 48, L"%.1fdB [闪避]", curVolDb - 20.0f);
             } else {
@@ -1323,7 +1343,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
 
             /* Mute & Dim -20dB pills */
             draw_pill_btn(g, fUI, CBTN_VOL_MUTE,
-                          RectF(SF(490.0f + ew), SF(524), SF(56), SF(27)),
+                          RectF(SF(393.0f + ew), SF(524), SF(54), SF(27)),
                           isMuted ? L"取消静" : L"静音",
                           isMuted ? Color(255, 190, 24, 60) : Color(255, 24, 34, 52),
                           isMuted ? Color(255, 225, 29, 72) : Color(255, 36, 51, 76),
@@ -1331,22 +1351,26 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                           Color(255, 248, 250, 252), 6.5f);
 
             draw_pill_btn(g, fUI, CBTN_VOL_DIM,
-                          RectF(SF(552.0f + ew), SF(524), SF(84), SF(27)),
-                          L"闪避 -20dB",
+                          RectF(SF(453.0f + ew), SF(524), SF(78), SF(27)),
+                          L"闪避-20dB",
                           isDimmed ? Color(255, 180, 83, 9)  : Color(255, 24, 34, 52),
                           isDimmed ? Color(255, 217, 119, 6) : Color(255, 36, 51, 76),
                           isDimmed ? Color(255, 251, 191, 36): Color(255, 48, 66, 94),
                           Color(255, 241, 245, 249), 6.5f);
 
             /* Pure Power-Amp Safety Ceiling Lock */
-            g.DrawString(L"上限锁", -1, &fSmall, PointF(SF(645.0f + ew), SF(530)), &brTextMuted);
+            g.DrawString(L"上限锁", -1, &fSmall, PointF(SF(539.0f + ew), SF(530)), &brTextMuted);
             draw_selector_pill(g, fSmall, CDROP_VOL_MAX,
-                               RectF(SF(688.0f + ew), SF(524), SF(116), SF(27)),
+                               RectF(SF(580.0f + ew), SF(524), SF(112), SF(27)),
                                kVolMaxItems[g_sel_vol_max]);
 
+            /* 1.0ms Lookahead Multi-Channel Anti-Clip Toggle */
+            draw_toggle_switch(g, fSmall, CTOG_ANTICLIP, SF(702.0f + ew), SF(528),
+                               acOn, L"防削波", SF(88));
+
             /* Sofa Remote / Multimedia Volume Keys Hook Toggle */
-            draw_toggle_switch(g, fSmall, CTOG_MEDIA_KEYS, SF(814.0f + ew), SF(528),
-                               g_cfg.media_keys_enabled != 0, L"遥控音量", SF(100));
+            draw_toggle_switch(g, fSmall, CTOG_MEDIA_KEYS, SF(802.0f + ew), SF(528),
+                               g_cfg.media_keys_enabled != 0, L"遥控音量", SF(106));
         }
 
         /* =========================================================
@@ -1814,6 +1838,12 @@ static void handle_canvas_click(HWND hwnd, int id, RectF zoneRc) {
                                 g_cfg.master_mute, nextDim, false);
         break;
     }
+    case CTOG_ANTICLIP:
+        g_cfg.anticlip_enabled = !g_cfg.anticlip_enabled;
+        aes67_config_save(&g_cfg);
+        if (aes67_engine_shm(g_engine))
+            aes67_engine_shm(g_engine)->anticlip_enabled = g_cfg.anticlip_enabled;
+        break;
     case CTOG_MEDIA_KEYS:
         g_cfg.media_keys_enabled = !g_cfg.media_keys_enabled;
         update_media_key_hook();
@@ -1894,6 +1924,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         create_controls(hwnd);
         sync_controls_from_cfg();
         aes67_engine_set_preamp(g_engine, g_cfg.master_vol_db, g_cfg.max_vol_db, g_cfg.master_mute, 0);
+        if (aes67_engine_shm(g_engine))
+            aes67_engine_shm(g_engine)->anticlip_enabled = g_cfg.anticlip_enabled;
         if (g_cfg.api_enabled) {
             g_api_srv = aes67_api_start(g_engine, g_cfg.api_port);
         }
@@ -1978,10 +2010,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 Aes67Shm *shm = aes67_engine_shm(g_engine);
                 if (shm && shm->preamp_DirtySeq != g_lastPreampSeq) {
                     g_lastPreampSeq = shm->preamp_DirtySeq;
-                    g_cfg.master_vol_db = shm->master_vol_db;
-                    g_cfg.max_vol_db    = shm->max_vol_db;
-                    g_cfg.master_mute   = shm->master_mute;
-                    g_sel_vol_max       = match_vol_max_index(g_cfg.max_vol_db);
+                    g_cfg.master_vol_db    = shm->master_vol_db;
+                    g_cfg.max_vol_db       = shm->max_vol_db;
+                    g_cfg.master_mute      = shm->master_mute;
+                    g_cfg.anticlip_enabled = shm->anticlip_enabled;
+                    g_sel_vol_max          = match_vol_max_index(g_cfg.max_vol_db);
                     g_volSavePending    = true;
                     g_volLastChangeMs   = GetTickCount64();
                 }

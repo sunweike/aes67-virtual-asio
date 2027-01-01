@@ -63,7 +63,10 @@
   "max_volume_pct": 100.0,
   "effective_db": -12.04,
   "muted": false,
-  "dimmed": false
+  "dimmed": false,
+  "anticlip_enabled": true,
+  "anticlip_hits": 0,
+  "anticlip_max_gr_db": 0.00
 }
 ```
 

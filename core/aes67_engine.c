@@ -99,7 +99,20 @@ static inline float smooth_ramp(int pos, int len) {
     return (float)(0.5 - 0.5 * cos(PI_D * x));
 }
 
-/* Sanitize NaN/Inf/denormal/out-of-range float; tracks intercepted anomalies */
+/* Sanitize NaN/Inf/denormal on Float32 ringbuffer ingest while preserving +30.1 dBFS (±32.0f) headroom
+ * for downstream Digital Preamp & 1.0ms Lookahead Anti-Clip Limiter! */
+static inline float sanitize_ingest_sample(float v, int64_t *nan_cnt) {
+    if (!isfinite(v)) {
+        (*nan_cnt)++;
+        return 0.0f;
+    }
+    if (v > 32.0f)  return 32.0f;
+    if (v < -32.0f) return -32.0f;
+    if (fabsf(v) < 1e-18f) return 0.0f;
+    return v;
+}
+
+/* Final output safety clamp before 24-bit L24 quantization */
 static inline float sanitize_sample(float v, int64_t *nan_cnt) {
     if (!isfinite(v)) {
         (*nan_cnt)++;
@@ -199,6 +212,8 @@ static DWORD WINAPI ctrl_thread_proc(LPVOID arg) {
             InterlockedExchange64(&shm->stat_underruns, 0);
             InterlockedExchange64(&shm->stat_overruns, 0);
             InterlockedExchange64(&shm->stat_nan_guarded, 0);
+            InterlockedExchange64(&shm->stat_anticlip_hits, 0);
+            shm->anticlip_max_gr_db = 0.0f;
             InterlockedExchange64(&shm->hw_fpga_late_pkts, 0);
             InterlockedExchange64(&shm->hw_rx_err_pkts, 0);
             for (int b = 0; b < JITTER_HIST_BINS; b++)
@@ -384,9 +399,11 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
     const int pkts_per_sec = 1000000 / ptime_us;
 
     float   *pcm = (float *)calloc((size_t)pkt_frames * AES67VSC_MAX_CHANNELS, sizeof(float));
+    float   *la_buf = (float *)calloc((size_t)pkt_frames * AES67VSC_MAX_CHANNELS, sizeof(float));
+    float   *req_gain = (float *)calloc((size_t)pkt_frames * 2 + 4, sizeof(float));
     uint8_t *rtp_pkt = (uint8_t *)calloc(12 + (size_t)pkt_frames * (size_t)ch_per_flow * 3 + 64, 1);
-    if (!pcm || !rtp_pkt) {
-        free(pcm); free(rtp_pkt);
+    if (!pcm || !la_buf || !req_gain || !rtp_pkt) {
+        free(pcm); free(la_buf); free(req_gain); free(rtp_pkt);
         if (hTimer) CloseHandle(hTimer);
         if (avrt) AvRevertMmThreadCharacteristics(avrt);
         timeEndPeriod(1);
@@ -432,6 +449,15 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
             cur_preamp_gain = powf(10.0f, init_v / 20.0f);
     }
     const float preamp_slew_coeff = 1.0f - expf(-1.0f / ((float)sr * 0.004f)); /* ~12ms 95% settle */
+
+    /* 1.0ms Lookahead Multi-Channel Linked Mastering Anti-Clip Limiter state (-0.10 dBFS true ceiling) */
+    const float lim_ceiling     = 0.9885531f; /* -0.10 dBFS */
+    const int   lim_hold_frames = (sr * 18) / 1000; /* 18ms bass-safe hold prevents LFE wave distortion */
+    const float lim_rel_coeff   = 1.0f - expf(-1.0f / ((float)sr * 0.045f)); /* ~135ms smooth recovery */
+    float       lim_gain        = 1.0f;
+    int         lim_hold        = 0;
+    int         lim_in_event    = 0;
+    int         was_anticlip    = shm->anticlip_enabled;
 
     /* Wait up to 350ms for initial PTPv2 lock */
     for (int i = 0; i < 35 && !InterlockedCompareExchange(&e->stop_flag, 0, 0); i++) {
@@ -589,7 +615,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                     const float *src = &shm->ring[idx * AES67VSC_MAX_CHANNELS];
                     float *dst_row = &pcm[i * AES67VSC_MAX_CHANNELS];
                     for (int c = 0; c < num_ch; c++) {
-                        dst_row[c] = sanitize_sample(src[c], &nan_found);
+                        dst_row[c] = sanitize_ingest_sample(src[c], &nan_found);
                     }
                 }
                 MemoryBarrier();
@@ -621,7 +647,7 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                             : 0.0f;
                     if (stop_drain_pos < fade_len) stop_drain_pos++;
                     for (int c = 0; c < num_ch; c++) {
-                        dst_row[c] = sanitize_sample(src[c], &nan_found) * g;
+                        dst_row[c] = sanitize_ingest_sample(src[c], &nan_found) * g;
                     }
                 }
                 MemoryBarrier();
@@ -712,6 +738,117 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
                         for (int c = 0; c < num_ch; c++) row[c] *= g;
                     }
                 }
+            }
+        }
+
+        /* 3.9. 1.0 ms Lookahead Multi-Channel Linked Mastering Anti-Clip Limiter:
+         * 100% bit-transparent (gain == 1.0f) below -0.10 dBFS; when VST3/Dirac/mpv hot Float32 peaks
+         * exceed -0.10 dBFS (up to +30 dBFS!), pre-ramps all channels together over 1.0ms so spatial
+         * imaging never shifts and zero flat-top clipping or click distortion ever reaches the DAC! */
+        if (shm->anticlip_enabled) {
+            if (!was_anticlip) {
+                memset(la_buf, 0, (size_t)pkt_frames * AES67VSC_MAX_CHANNELS * sizeof(float));
+                lim_gain = 1.0f;
+                lim_hold = 0;
+                lim_in_event = 0;
+                was_anticlip = 1;
+            }
+
+            float min_req = 1.0f;
+            for (int i = 0; i < pkt_frames; i++) {
+                const float *r0 = &la_buf[i * AES67VSC_MAX_CHANNELS];
+                float pk0 = 0.0f;
+                for (int c = 0; c < num_ch; c++) {
+                    float a = fabsf(r0[c]);
+                    if (a > pk0) pk0 = a;
+                }
+                float rg0 = (pk0 > lim_ceiling) ? (lim_ceiling / pk0) : 1.0f;
+                req_gain[i] = rg0;
+                if (rg0 < min_req) min_req = rg0;
+
+                const float *r1 = &pcm[i * AES67VSC_MAX_CHANNELS];
+                float pk1 = 0.0f;
+                for (int c = 0; c < num_ch; c++) {
+                    float a = fabsf(r1[c]);
+                    if (a > pk1) pk1 = a;
+                }
+                float rg1 = (pk1 > lim_ceiling) ? (lim_ceiling / pk1) : 1.0f;
+                req_gain[pkt_frames + i] = rg1;
+                if (rg1 < min_req) min_req = rg1;
+            }
+
+            if (min_req >= 1.0f && lim_gain >= 0.999999f) {
+                /* Zero-cost O(1) pointer swap: 100% bit-exact pass-through! */
+                float *tmp_ptr = la_buf;
+                la_buf = pcm;
+                pcm = tmp_ptr;
+                lim_gain = 1.0f;
+                lim_in_event = 0;
+                shm->anticlip_cur_gr_db = 0.0f;
+            } else {
+                float min_g_pkt = 1.0f;
+                for (int i = 0; i < pkt_frames; i++) {
+                    if (req_gain[i] < lim_gain) lim_gain = req_gain[i];
+
+                    float steepest_drop = 0.0f;
+                    for (int j = 1; j <= pkt_frames; j++) {
+                        float future_rg = req_gain[i + j];
+                        if (future_rg < lim_gain) {
+                            float slope = (future_rg - lim_gain) / (float)j;
+                            if (slope < steepest_drop) steepest_drop = slope;
+                        }
+                    }
+
+                    if (steepest_drop < 0.0f) {
+                        lim_gain += steepest_drop;
+                        if (lim_gain < req_gain[i]) lim_gain = req_gain[i];
+                        lim_hold = lim_hold_frames;
+                        if (!lim_in_event) {
+                            lim_in_event = 1;
+                            InterlockedIncrement64(&shm->stat_anticlip_hits);
+                        }
+                    } else if (req_gain[i] < 1.0f) {
+                        lim_hold = lim_hold_frames;
+                        if (!lim_in_event) {
+                            lim_in_event = 1;
+                            InterlockedIncrement64(&shm->stat_anticlip_hits);
+                        }
+                    } else if (lim_hold > 0) {
+                        lim_hold--;
+                    } else {
+                        lim_gain += (1.0f - lim_gain) * lim_rel_coeff;
+                        if (lim_gain >= 0.999999f) {
+                            lim_gain = 1.0f;
+                            lim_in_event = 0;
+                        } else if (lim_gain > 0.995f) {
+                            lim_in_event = 0;
+                        }
+                    }
+
+                    if (lim_gain < min_g_pkt) min_g_pkt = lim_gain;
+                    float *out_row = &la_buf[i * AES67VSC_MAX_CHANNELS];
+                    for (int c = 0; c < num_ch; c++) out_row[c] *= lim_gain;
+                }
+
+                float *tmp_ptr = la_buf;
+                la_buf = pcm;
+                pcm = tmp_ptr;
+
+                float gr_db = (min_g_pkt < 0.9995f) ? (20.0f * log10f(min_g_pkt > 1e-4f ? min_g_pkt : 1e-4f)) : 0.0f;
+                shm->anticlip_cur_gr_db = gr_db;
+                if (gr_db < shm->anticlip_max_gr_db)
+                    shm->anticlip_max_gr_db = gr_db;
+            }
+        } else {
+            was_anticlip = 0;
+            lim_gain = 1.0f;
+            lim_hold = 0;
+            lim_in_event = 0;
+            shm->anticlip_cur_gr_db = 0.0f;
+            int64_t dummy_nan = 0;
+            for (int i = 0; i < pkt_frames; i++) {
+                float *row = &pcm[i * AES67VSC_MAX_CHANNELS];
+                for (int c = 0; c < num_ch; c++) row[c] = sanitize_sample(row[c], &dummy_nan);
             }
         }
 
@@ -891,6 +1028,8 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
 
     for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++) shm->peak_db[c] = -120.0f;
     free(pcm);
+    free(la_buf);
+    free(req_gain);
     free(rtp_pkt);
     if (hTimer) CloseHandle(hTimer);
     if (avrt) AvRevertMmThreadCharacteristics(avrt);
@@ -928,6 +1067,10 @@ Aes67Engine *aes67_engine_create(void) {
     e->shm->max_vol_db = 0.0f;
     e->shm->master_mute = 0;
     e->shm->master_dim = 0;
+    e->shm->anticlip_enabled = 1;
+    e->shm->anticlip_cur_gr_db = 0.0f;
+    e->shm->anticlip_max_gr_db = 0.0f;
+    e->shm->stat_anticlip_hits = 0;
     e->shm->tx_core_id = -1;
     for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++)
         e->shm->peak_db[c] = -120.0f;
@@ -1050,6 +1193,10 @@ int aes67_engine_start(Aes67Engine *e, const Aes67Config *cfg) {
     e->shm->master_vol_db = e->cfg.master_vol_db;
     e->shm->max_vol_db = e->cfg.max_vol_db;
     e->shm->master_mute = e->cfg.master_mute;
+    e->shm->anticlip_enabled = e->cfg.anticlip_enabled;
+    e->shm->anticlip_cur_gr_db = 0.0f;
+    e->shm->anticlip_max_gr_db = 0.0f;
+    e->shm->stat_anticlip_hits = 0;
     e->shm->num_flows = e->num_flows;
     e->shm->packet_payload_bytes = 12 + pkt_frames * e->flows[0].channels * 3;
     e->shm->wire_bitrate_mbps = (total_wire_bytes_per_tick * 8.0 * (1000000.0 / (double)e->cfg.ptime_us)) / 1e6;
