@@ -390,14 +390,22 @@ static void refresh_nics(void) {
 static std::wstring format_nic_item(int idx) {
     if (idx < 0 || idx >= g_nic_count) return L"未检测到活动网卡";
     char buf[256];
-    double gbps = (double)g_nics[idx].link_speed_bps / 1e9;
+    uint64_t spd = g_nics[idx].link_speed_bps;
+    /* Windows reports TransmitLinkSpeed = ULONG64_MAX when Ethernet link is disconnected/powered off */
+    if (!g_nics[idx].is_up || spd == ~(uint64_t)0 || spd > 400000000000ULL) {
+        snprintf(buf, sizeof(buf), "%s  ·  %s  ·  %s (%s)",
+                 g_nics[idx].friendly_name, g_nics[idx].ipv4, g_nics[idx].description,
+                 g_nics[idx].is_up ? "已连接" : "待机·等待解码器上电");
+        return utf8_to_wide(buf);
+    }
+    double gbps = (double)spd / 1e9;
     if (gbps >= 0.99) {
         snprintf(buf, sizeof(buf), "%s  ·  %s  ·  %s (%.0f Gbps)",
                  g_nics[idx].friendly_name, g_nics[idx].ipv4, g_nics[idx].description, gbps);
-    } else if (g_nics[idx].link_speed_bps >= 1000000ULL) {
+    } else if (spd >= 1000000ULL) {
         snprintf(buf, sizeof(buf), "%s  ·  %s  ·  %s (%llu Mbps)",
                  g_nics[idx].friendly_name, g_nics[idx].ipv4, g_nics[idx].description,
-                 (unsigned long long)(g_nics[idx].link_speed_bps / 1000000ULL));
+                 (unsigned long long)(spd / 1000000ULL));
     } else {
         snprintf(buf, sizeof(buf), "%s  ·  %s  ·  %s",
                  g_nics[idx].friendly_name, g_nics[idx].ipv4, g_nics[idx].description);
@@ -783,55 +791,65 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         g.FillEllipse(&brGlow, SF(28), SF(32), SF(28), SF(28));
         g.FillEllipse(&brOrb,  SF(35), SF(39), SF(14), SF(14));
 
-        const wchar_t *heroTitle = locked
-            ? L"AES67 虚拟声卡 Studio  ·  PTPv2 主时钟已锁定"
-            : (running ? L"AES67 虚拟声卡 Studio  ·  等待解码器时钟..."
-                       : L"AES67 虚拟声卡 Studio  ·  引擎已停止");
-        g.DrawString(heroTitle, -1, &fTitle, PointF(SF(62), SF(22)), &brTextMain);
-
-        const wchar_t *subLine = g_asio_registered
-            ? L"✓ ASIO 驱动已就绪 (AES67 Virtual ASIO)  ·  C1 余弦无缝防爆音保护已激活"
-            : L"⚠ ASIO 驱动未注册 — 点击右侧「注册驱动」一次即可在视界 MPV 中选用";
-        g.DrawString(subLine, -1, &fSub, PointF(SF(62), SF(50)),
-                     g_asio_registered ? &brAccentGreen : &brAccentAmber);
-
+        /* Render right-hand action buttons first so left-hand title & subtitle strictly respect btnLeft */
         REAL btnRight = rcHero.X + rcHero.Width - SF(14);
         draw_pill_btn(g, fUI, CBTN_DECODER_WEB,
-                      RectF(btnRight - SF(88), SF(26), SF(88), SF(34)),
+                      RectF(btnRight - SF(84), SF(27), SF(84), SF(32)),
                       L"解码器后台", Color(255, 24, 34, 52), Color(255, 36, 51, 76),
                       Color(255, 48, 66, 94), Color(255, 186, 230, 253));
-        btnRight -= SF(95);
+        btnRight -= SF(90);
 
         draw_pill_btn(g, fBtn, CBTN_DANTE_CTRL,
-                      RectF(btnRight - SF(88), SF(26), SF(88), SF(34)),
+                      RectF(btnRight - SF(82), SF(27), SF(82), SF(32)),
                       L"内置路由", Color(255, 14, 116, 144), Color(255, 8, 145, 178),
                       Color(255, 56, 189, 248), Color(255, 240, 249, 255));
-        btnRight -= SF(95);
+        btnRight -= SF(88);
 
         if (g_asio_registered) {
             draw_pill_btn(g, fUI, CBTN_UNREG_ASIO,
-                          RectF(btnRight - SF(58), SF(26), SF(58), SF(34)),
+                          RectF(btnRight - SF(52), SF(27), SF(52), SF(32)),
                           L"卸载", Color(255, 24, 34, 52), Color(255, 68, 30, 42),
                           Color(255, 48, 66, 94), Color(255, 180, 192, 210));
-            btnRight -= SF(65);
+            btnRight -= SF(58);
         }
 
         draw_pill_btn(g, fBtn, CBTN_REG_ASIO,
-                      RectF(btnRight - SF(86), SF(26), SF(86), SF(34)),
+                      RectF(btnRight - SF(80), SF(27), SF(80), SF(32)),
                       g_asio_registered ? L"重新注册" : L"注册驱动",
                       g_asio_registered ? Color(255, 24, 34, 52) : Color(255, 37, 99, 235),
                       g_asio_registered ? Color(255, 36, 51, 76) : Color(255, 59, 130, 246),
                       g_asio_registered ? Color(255, 48, 66, 94) : Color(255, 96, 165, 250),
                       Color(255, 248, 250, 252));
-        btnRight -= SF(93);
+        btnRight -= SF(86);
 
+        REAL btnLeft = btnRight - SF(96);
         draw_pill_btn(g, fBtn, CBTN_START_STOP,
-                      RectF(btnRight - SF(102), SF(26), SF(102), SF(34)),
+                      RectF(btnLeft, SF(27), SF(96), SF(32)),
                       running ? L"■  停止引擎" : L"▶  启动引擎",
                       running ? Color(255, 190, 24, 60) : Color(255, 5, 150, 105),
                       running ? Color(255, 225, 29, 72) : Color(255, 16, 185, 129),
                       running ? Color(255, 244, 63, 94) : Color(255, 52, 211, 153),
                       Color(255, 255, 255, 255));
+
+        StringFormat heroSf;
+        heroSf.SetAlignment(StringAlignmentNear);
+        heroSf.SetLineAlignment(StringAlignmentCenter);
+        heroSf.SetTrimming(StringTrimmingEllipsisCharacter);
+        heroSf.SetFormatFlags(StringFormatFlagsNoWrap);
+        REAL heroTxtW = btnLeft - SF(74);
+        if (heroTxtW < SF(200)) heroTxtW = SF(200);
+
+        const wchar_t *heroTitle = locked
+            ? L"AES67 虚拟声卡 Studio  ·  PTPv2 主时钟已锁定"
+            : (running ? L"AES67 虚拟声卡 Studio  ·  等待解码器时钟..."
+                       : L"AES67 虚拟声卡 Studio  ·  引擎已停止");
+        g.DrawString(heroTitle, -1, &fTitle, RectF(SF(62), SF(19), heroTxtW, SF(26)), &heroSf, &brTextMain);
+
+        const wchar_t *subLine = g_asio_registered
+            ? L"✓ ASIO 驱动已就绪 (AES67 Virtual ASIO)  ·  六重防爆音已激活"
+            : L"⚠ ASIO 驱动未注册 — 点击右侧「注册驱动」即可在视界 MPV 中选用";
+        g.DrawString(subLine, -1, &fSub, RectF(SF(62), SF(47), heroTxtW, SF(20)), &heroSf,
+                     g_asio_registered ? &brAccentGreen : &brAccentAmber);
 
         /* =========================================================
          * 2. CONFIGURATION CARD (y = 96 .. 330)
@@ -972,9 +990,15 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         g.DrawString(L"端到端硬实时发包抖动 & 解码器 FPGA 实测收流", -1, &fSmall, PointF(rcB.X + SF(14), rcB.Y + SF(8)), &brAccentCyan);
         if (running && shm) {
             char j1[160];
-            snprintf(j1, sizeof(j1), "发端 P50 %.1fus   P99 %.1fus   P99.9 %.1fus   峰值 %.1fus",
+            snprintf(j1, sizeof(j1), "发端 P50 %.1fus  P99 %.1fus  P99.9 %.1fus  峰值 %.1fus",
                      shm->tx_jitter_p50_us, shm->tx_jitter_p99_us, shm->tx_jitter_p999_us, shm->tx_jitter_max_us);
-            g.DrawString(utf8_to_wide(j1).c_str(), -1, &fMono, PointF(rcB.X + SF(14), rcB.Y + SF(27)), &brTextMain);
+            StringFormat cardLineSf;
+            cardLineSf.SetAlignment(StringAlignmentNear);
+            cardLineSf.SetLineAlignment(StringAlignmentCenter);
+            cardLineSf.SetTrimming(StringTrimmingEllipsisCharacter);
+            cardLineSf.SetFormatFlags(StringFormatFlagsNoWrap);
+            g.DrawString(utf8_to_wide(j1).c_str(), -1, &fMono,
+                         RectF(rcB.X + SF(14), rcB.Y + SF(25), cardW - SF(24), SF(19)), &cardLineSf, &brTextMain);
 
             if (shm->hw_hb_online) {
                 char hbLine[180];
@@ -991,8 +1015,8 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                 REAL barX = rcB.X + SF(14), barY = rcB.Y + SF(51), barW = cardW - SF(142), barH = SF(7);
                 fill_round_rect(g, RectF(barX, barY, barW, barH), SF(3), brCardAlt);
                 double budget = (shm->rx_latency_us > 500) ? (double)shm->rx_latency_us : 5000.0;
-                double ratio = shm->tx_jitter_max_us / budget;
-                if (ratio < 0.025) ratio = 0.025;
+                double ratio = shm->tx_jitter_p999_us / budget;
+                if (ratio < 0.03) ratio = 0.03;
                 if (ratio > 1.0) ratio = 1.0;
                 Color hCol = (ratio < 0.35) ? Color(255, 16, 185, 129)
                            : ((ratio < 0.7) ? Color(255, 245, 158, 11) : Color(255, 244, 63, 94));
@@ -1071,25 +1095,6 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         fill_round_rect(g, rcM, SF(12), brCard);
         draw_round_rect(g, rcM, SF(12), penCard);
 
-        int activeToneCh = (running && shm) ? shm->test_tone_channel : -1;
-        wchar_t mTitle[160];
-        if (activeToneCh >= 0) {
-            wchar_t spk[32] = {0};
-            route_ui_get_speaker_label(activeToneCh, spk, 32);
-            if (spk[0]) {
-                _snwprintf(mTitle, 160, L"实时通道电平桥 (%d 通道)  ·  🔊 正在单独测试 Ch %02d [%ls] (再次点击柱条即停)",
-                           g_cfg.num_channels, activeToneCh + 1, spk);
-            } else {
-                _snwprintf(mTitle, 160, L"实时通道电平桥 (%d 通道)  ·  🔊 正在单独测试 Ch %02d (再次点击柱条或点下方按钮即停)",
-                           g_cfg.num_channels, activeToneCh + 1);
-            }
-        } else {
-            _snwprintf(mTitle, 160, L"实时通道电平桥 (%d 通道 · dBFS)  —  已同步解码器音箱名，点击任意柱条即可单独测箱",
-                       g_cfg.num_channels);
-        }
-        g.DrawString(mTitle, -1, &fSec, PointF(rcM.X + SF(16), rcM.Y + SF(11)),
-                     activeToneCh >= 0 ? &brAccentAmber : &brAccentCyan);
-
         int total_ch = g_cfg.num_channels;
         if (total_ch < 1) total_ch = 1;
         if (total_ch > AES67VSC_MAX_CHANNELS) total_ch = AES67VSC_MAX_CHANNELS;
@@ -1105,6 +1110,28 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                 if (tmpSpk[0]) { hasDecoderSpkLabel = true; break; }
             }
         }
+
+        int activeToneCh = (running && shm) ? shm->test_tone_channel : -1;
+        wchar_t mTitle[160];
+        if (activeToneCh >= 0) {
+            wchar_t spk[32] = {0};
+            route_ui_get_speaker_label(activeToneCh, spk, 32);
+            if (spk[0]) {
+                _snwprintf(mTitle, 160, L"实时通道电平桥 (%d 通道)  ·  ▶ 正在单独测试 Ch %02d [%ls] (再次点击柱条即停)",
+                           g_cfg.num_channels, activeToneCh + 1, spk);
+            } else {
+                _snwprintf(mTitle, 160, L"实时通道电平桥 (%d 通道)  ·  ▶ 正在单独测试 Ch %02d (再次点击柱条或点下方按钮即停)",
+                           g_cfg.num_channels, activeToneCh + 1);
+            }
+        } else if (hasDecoderSpkLabel) {
+            _snwprintf(mTitle, 160, L"实时通道电平桥 (%d 通道 · dBFS)  —  已同步解码器音箱名，点击任意柱条即可单独测箱",
+                       g_cfg.num_channels);
+        } else {
+            _snwprintf(mTitle, 160, L"实时通道电平桥 (%d 通道 · dBFS)  —  标准声道视图，点击任意柱条即可单独测箱",
+                       g_cfg.num_channels);
+        }
+        g.DrawString(mTitle, -1, &fSec, PointF(rcM.X + SF(16), rcM.Y + SF(11)),
+                     activeToneCh >= 0 ? &brAccentAmber : &brAccentCyan);
         bool hasAnySpkLabel = hasDecoderSpkLabel || (rows == 1 && get_standard_layout_role(total_ch, 0)[0] != L'\0');
         REAL bottomLabelReserve = (rows == 1 && hasAnySpkLabel) ? SF(34) : SF(22);
 
@@ -1573,6 +1600,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             update_tray_state();
             route_ui_trigger_bg_sync(false);
+            /* Auto-refresh cached NIC link speed/up state when decoder powers ON/OFF */
+            {
+                static uint64_t s_lastNicCheckMs = 0;
+                uint64_t nowMs = GetTickCount64();
+                if (g_openDropId == CWID_NONE && (nowMs - s_lastNicCheckMs) >= 2500) {
+                    s_lastNicCheckMs = nowMs;
+                    if (g_sel_nic >= 0 && g_sel_nic < g_nic_count) {
+                        int curUp = aes67_nic_is_link_up(g_nics[g_sel_nic].if_index);
+                        if (curUp != g_nics[g_sel_nic].is_up) {
+                            refresh_nics();
+                        }
+                    }
+                }
+            }
             if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
                 InvalidateRect(hwnd, NULL, FALSE);
             }

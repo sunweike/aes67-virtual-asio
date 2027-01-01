@@ -1453,9 +1453,16 @@ int aes67_arc_watchdog_heal(const char *local_ip,
     if (aes67_arc_query_device(local_ip, use_ip, prof_port, local_flows, num_local_flows, ch_per_flow, &dev) != 0 || !dev.online)
         return 0;
 
+    int max_local_ch = 0;
+    for (int f = 0; f < num_local_flows; f++) max_local_ch += local_flows[f].channels;
+
     int need_heal = 0;
     for (int i = 0; i < dev.rx_count && i < prof_cnt; i++) {
         int want_ch = prof_map[i];
+        if (want_ch > max_local_ch) {
+            prof_map[i] = 0;
+            want_ch = 0;
+        }
         if (want_ch > 0) {
             if (!dev.rx[i].is_external_aes67 || dev.rx[i].mapped_local_ch != want_ch || dev.rx[i].rx_status != 0x0101) {
                 need_heal = 1;

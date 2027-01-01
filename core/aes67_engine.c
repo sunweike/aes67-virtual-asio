@@ -437,10 +437,17 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
 
     uint16_t rtp_seq = 0;
     int64_t  frames_since_tick = 0;
+    int      was_ptp_locked = ptp_snap.locked;
+    int      jitter_warmup_pkts = 60; /* skip initial 60ms cold-start / PTP epoch snap transients */
 
     while (!InterlockedCompareExchange(&e->stop_flag, 0, 0)) {
         /* 1. Wait-free PTPv2 clock snapshot */
         aes67_ptp_snapshot(e->ptp, &ptp_snap);
+        if (ptp_snap.locked && !was_ptp_locked) {
+            /* Decoder just powered ON and locked PTPv2: allow 350ms epoch/PLL handoff settle, then clear transient */
+            jitter_warmup_pkts = 350;
+        }
+        was_ptp_locked = ptp_snap.locked;
 
         /* 2. Exact PTP packet deadline */
         int64_t target_ptp_ns = samples_to_ptp_ns(next_sample_idx, sr) + tx_offset_ns;
@@ -497,18 +504,27 @@ static DWORD WINAPI tx_thread_proc(LPVOID arg) {
         }
         if (InterlockedCompareExchange(&e->stop_flag, 0, 0)) break;
 
-        /* O(1) lock-free jitter histogram update */
-        int64_t late_ns = now_ptp_ns - target_ptp_ns;
-        if (late_ns < 0) late_ns = 0;
-        int bin = (int)(late_ns / 500LL); /* 0.5 us per bin */
-        if (bin >= JITTER_HIST_BINS) bin = JITTER_HIST_BINS - 1;
-        InterlockedIncrement(&e->jitter_hist[bin]);
-        LONG tenths = (LONG)(late_ns / 100LL);
-        LONG prev_max = e->jitter_max_tenths_us;
-        while (tenths > prev_max) {
-            LONG old = InterlockedCompareExchange(&e->jitter_max_tenths_us, tenths, prev_max);
-            if (old == prev_max) break;
-            prev_max = old;
+        /* O(1) lock-free jitter histogram update (after cold-start / PTP handoff warmup) */
+        if (jitter_warmup_pkts > 0) {
+            jitter_warmup_pkts--;
+            if (jitter_warmup_pkts == 0) {
+                for (int b = 0; b < JITTER_HIST_BINS; b++)
+                    InterlockedExchange(&e->jitter_hist[b], 0);
+                InterlockedExchange(&e->jitter_max_tenths_us, 0);
+            }
+        } else {
+            int64_t late_ns = now_ptp_ns - target_ptp_ns;
+            if (late_ns < 0) late_ns = 0;
+            int bin = (int)(late_ns / 500LL); /* 0.5 us per bin */
+            if (bin >= JITTER_HIST_BINS) bin = JITTER_HIST_BINS - 1;
+            InterlockedIncrement(&e->jitter_hist[bin]);
+            LONG tenths = (LONG)(late_ns / 100LL);
+            LONG prev_max = e->jitter_max_tenths_us;
+            while (tenths > prev_max) {
+                LONG old = InterlockedCompareExchange(&e->jitter_max_tenths_us, tenths, prev_max);
+                if (old == prev_max) break;
+                prev_max = old;
+            }
         }
 
         /* 3. Lock-free SPSC ringbuffer read + Zero-Pop waveform crossfade/drain */
