@@ -2384,7 +2384,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     wc.lpszClassName = L"AES67VirtualSoundcardMainWnd";
     wc.hbrBackground = NULL;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hIcon = g_iconLocked ? g_iconLocked : LoadIconW(NULL, IDI_APPLICATION);
+    HICON hAppIco = LoadIconW(hInst, MAKEINTRESOURCEW(101));
+    wc.hIcon = hAppIco ? hAppIco : (g_iconLocked ? g_iconLocked : LoadIconW(NULL, IDI_APPLICATION));
     RegisterClassW(&wc);
 
     RECT wr = {0, 0, MulDiv(BASE_W, g_dpi, 96), MulDiv(BASE_H, g_dpi, 96)};

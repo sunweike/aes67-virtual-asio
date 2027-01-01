@@ -1,0 +1,23 @@
+#include <windows.h>
+
+101 ICON "../build/studio.ico"
+
+1 24
+BEGIN
+    "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>\r\n"
+    "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0"" xmlns:asmv3=""urn:schemas-microsoft-com:asm.v3"">\r\n"
+    "  <trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">\r\n"
+    "    <security>\r\n"
+    "      <requestedPrivileges>\r\n"
+    "        <requestedExecutionLevel level=""requireAdministrator"" uiAccess=""false""/>\r\n"
+    "      </requestedPrivileges>\r\n"
+    "    </security>\r\n"
+    "  </trustInfo>\r\n"
+    "  <asmv3:application>\r\n"
+    "    <asmv3:windowsSettings>\r\n"
+    "      <dpiAware xmlns=""http://schemas.microsoft.com/SMI/2005/WindowsSettings"">true/pm</dpiAware>\r\n"
+    "      <dpiAwareness xmlns=""http://schemas.microsoft.com/SMI/2016/WindowsSettings"">PerMonitorV2</dpiAwareness>\r\n"
+    "    </asmv3:windowsSettings>\r\n"
+    "  </asmv3:application>\r\n"
+    "</assembly>\r\n"
+END

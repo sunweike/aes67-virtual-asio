@@ -1043,7 +1043,19 @@ Aes67Engine *aes67_engine_create(void) {
     e->s_tx = INVALID_SOCKET;
     e->s_sap = INVALID_SOCKET;
 
-    e->hShm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+    /* Allow seamless shared-memory & tick-event IPC even if one side (DAW/Studio) runs elevated as Admin */
+    SECURITY_DESCRIPTOR sd;
+    SECURITY_ATTRIBUTES sa;
+    SECURITY_ATTRIBUTES *psa = NULL;
+    if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = &sd;
+        sa.bInheritHandle = FALSE;
+        psa = &sa;
+    }
+
+    e->hShm = CreateFileMappingW(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE,
                                  0, (DWORD)sizeof(Aes67Shm), AES67VSC_SHM_NAME);
     if (!e->hShm) {
         free(e);
@@ -1075,7 +1087,7 @@ Aes67Engine *aes67_engine_create(void) {
     for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++)
         e->shm->peak_db[c] = -120.0f;
 
-    e->hTickEvent = CreateEventW(NULL, FALSE, FALSE, AES67VSC_TICK_EVENT_NAME);
+    e->hTickEvent = CreateEventW(psa, FALSE, FALSE, AES67VSC_TICK_EVENT_NAME);
     return e;
 }
 

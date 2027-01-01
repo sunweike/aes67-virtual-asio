@@ -36,6 +36,7 @@ jobs:
         with:
           name: AES67-Virtual-Soundcard-Studio-win64
           path: |
+            dist/AES67-Virtual-Soundcard-Studio-Setup-x64.exe
             dist/AES67VirtualSoundcard.exe
             dist/aes67_asio_x64.dll
             dist/register_asio_admin.bat
