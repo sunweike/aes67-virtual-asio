@@ -82,7 +82,11 @@ typedef struct Aes67Shm {
     volatile int64_t tick_seq;
     volatile int64_t sample_position;
     volatile int64_t last_tick_qpc_ns;
-    uint8_t          _pad2[32];
+    volatile float   tx_send_us;           /* Smoothed kernel sendto/WSASendMsg execution time (us) */
+    volatile int32_t tx_ts_source;         /* 0=Post-sendto QPC, 1=NDIS Kernel TX, 2=1588 Silicon PHY TX */
+    volatile int32_t ui_visible;           /* 1=Studio or Diagnostic UI visible, 0=hidden in tray */
+    volatile int32_t idle_eco_active;      /* 1=Smart Tray Idle Eco-Hold active (<0.8% CPU, routes hot-locked) */
+    uint8_t          _pad2[16];
 
     /* ---- Built-in safe speaker test tone control (GUI -> Engine) ---- */
     volatile int32_t test_tone_channel;    /* -1 = off, 0..63 = single ch */

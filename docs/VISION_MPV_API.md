@@ -16,7 +16,7 @@
 ```json
 {
   "service": "aes67-virtual-asio",
-  "version": "3.6.0",
+  "version": "3.9.2",
   "active": true,
   "host": "127.0.0.1",
   "port": 18670,
@@ -34,7 +34,7 @@
 ### 1. 健康探活 `GET /api/v1/ping`
 返回：
 ```json
-{"ok":true,"service":"aes67-virtual-asio","version":"3.6.0","asio_driver":"AES67 Virtual ASIO","api_port":18670,"pid":10560}
+{"ok":true,"service":"aes67-virtual-asio","version":"3.9.2","asio_driver":"AES67 Virtual ASIO","api_port":18670,"pid":10560}
 ```
 
 ### 2. 查询/设置数字前级总音量 `GET | POST /api/v1/volume`
@@ -83,9 +83,10 @@
 {
   "ok": true,
   "service": "aes67-virtual-asio",
-  "version": "3.6.0",
+  "version": "3.9.2",
   "api_port": 18670,
   "engine_running": true,
+  "idle_eco_active": false,
   "sample_rate": 48000,
   "channels": 12,
   "volume_db": -6.00,
@@ -99,9 +100,11 @@
   "nic_ip": "169.254.8.1",
   "ptp_locked": true,
   "ptp_gm_ip": "169.254.8.22",
-  "ptp_offset_us": 1.80,
-  "tx_jitter_p50_us": 0.00,
-  "tx_jitter_p99_us": 0.50,
+  "ptp_offset_us": 0.38,
+  "ptp_ts_source": "hardware_1588",
+  "tx_ts_source": "hardware_1588_tx",
+  "tx_jitter_p50_us": 0.43,
+  "tx_jitter_p99_us": 8.38,
   "hw_decoder_online": true,
   "hw_fpga_jitter_us": 20.80,
   "hw_late_packets": 0,

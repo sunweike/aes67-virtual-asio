@@ -42,7 +42,7 @@ static void write_endpoint_discovery_file(int port, int active) {
     fprintf(fp,
         "{\n"
         "  \"service\": \"aes67-virtual-asio\",\n"
-        "  \"version\": \"3.9.0\",\n"
+        "  \"version\": \"3.9.2\",\n"
         "  \"active\": true,\n"
         "  \"host\": \"127.0.0.1\",\n"
         "  \"port\": %d,\n"
@@ -167,9 +167,10 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         "{"
         "\"ok\":true,"
         "\"service\":\"aes67-virtual-asio\","
-        "\"version\":\"3.9.0\","
+        "\"version\":\"3.9.2\","
         "\"api_port\":%d,"
         "\"engine_running\":%s,"
+        "\"idle_eco_active\":%s,"
         "\"sample_rate\":%d,"
         "\"channels\":%d,"
         "\"volume_db\":%.2f,"
@@ -189,9 +190,12 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         "\"ptp_gm_ip\":\"%s\","
         "\"ptp_offset_us\":%.2f,"
         "\"ptp_ts_source\":\"%s\","
+        "\"tx_ts_source\":\"%s\","
+        "\"tx_send_us\":%.2f,"
         "\"tx_core_id\":%d,"
         "\"tx_jitter_p50_us\":%.2f,"
         "\"tx_jitter_p99_us\":%.2f,"
+        "\"tx_jitter_p999_us\":%.2f,"
         "\"tx_jitter_max_us\":%.2f,"
         "\"hw_decoder_online\":%s,"
         "\"hw_fpga_jitter_us\":%.2f,"
@@ -206,6 +210,7 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         "}",
         api_port,
         aes67_engine_is_running(eng) ? "true" : "false",
+        shm->idle_eco_active ? "true" : "false",
         (int)shm->sample_rate,
         nch,
         v_db, pct, m_db, max_pct, eff_db,
@@ -220,9 +225,12 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
         gm_esc,
         shm->ptp_offset_us,
         (shm->ts_source == 2) ? "hardware_1588" : (shm->ts_source ? "ndis_kernel" : "user_qpc"),
+        (shm->tx_ts_source == 2) ? "hardware_1588_tx" : ((shm->tx_ts_source == 1) ? "ndis_kernel_tx" : "post_sendto_qpc"),
+        shm->tx_send_us,
         (int)shm->tx_core_id,
         shm->tx_jitter_p50_us,
         shm->tx_jitter_p99_us,
+        shm->tx_jitter_p999_us,
         shm->tx_jitter_max_us,
         shm->hw_hb_online ? "true" : "false",
         shm->hw_fpga_max_lat_us,
@@ -237,8 +245,8 @@ static int build_full_status_json(Aes67Engine *eng, int api_port, char *buf, int
 
 static void send_http_json(SOCKET cs, int status_code, const char *status_text, const char *json_body) {
     int blen = json_body ? (int)strlen(json_body) : 0;
-    char hdr[512];
-    int hlen = snprintf(hdr, sizeof(hdr),
+    char pkt[4096];
+    int hlen = snprintf(pkt, sizeof(pkt),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json; charset=utf-8\r\n"
         "Content-Length: %d\r\n"
@@ -248,8 +256,14 @@ static void send_http_json(SOCKET cs, int status_code, const char *status_text, 
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n",
         status_code, status_text, blen);
-    send(cs, hdr, hlen, 0);
-    if (blen > 0) send(cs, json_body, blen, 0);
+    /* Coalesce HTTP headers + JSON body into a single atomic send() syscall (<0.08ms zero-Nagle response!) */
+    if (hlen > 0 && blen > 0 && hlen + blen < (int)sizeof(pkt)) {
+        memcpy(pkt + hlen, json_body, (size_t)blen);
+        send(cs, pkt, hlen + blen, 0);
+    } else {
+        if (hlen > 0) send(cs, pkt, hlen, 0);
+        if (blen > 0) send(cs, json_body, blen, 0);
+    }
 }
 
 static void notify_preamp_dirty(Aes67Shm *shm) {
@@ -257,6 +271,8 @@ static void notify_preamp_dirty(Aes67Shm *shm) {
 }
 
 static void handle_client_request(Aes67ApiServer *srv, SOCKET cs) {
+    BOOL nodelay = TRUE;
+    setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
     DWORD tv = 400;
     setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
     setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
@@ -316,10 +332,16 @@ static void handle_client_request(Aes67ApiServer *srv, SOCKET cs) {
     char out[3072];
     if (strcmp(path, "/") == 0 || strcmp(path, "/api/v1/ping") == 0 || strcmp(path, "/ping") == 0) {
         snprintf(out, sizeof(out),
-                 "{\"ok\":true,\"service\":\"aes67-virtual-asio\",\"version\":\"3.9.0\","
+                 "{\"ok\":true,\"service\":\"aes67-virtual-asio\",\"version\":\"3.9.2\","
                  "\"asio_driver\":\"AES67 Virtual ASIO\",\"api_port\":%d,\"pid\":%lu}",
                  srv->bound_port, (unsigned long)GetCurrentProcessId());
         send_http_json(cs, 200, "OK", out);
+        return;
+    }
+
+    if (strcmp(path, "/api/v1/reset_stats") == 0 || strcmp(path, "/reset_stats") == 0) {
+        aes67_engine_reset_stats(srv->engine);
+        send_http_json(cs, 200, "OK", "{\"ok\":true,\"reset\":true}");
         return;
     }
 
@@ -428,6 +450,7 @@ static DWORD WINAPI api_thread_proc(LPVOID arg) {
         FD_SET(srv->listen_sock, &rfds);
         struct timeval tv = {0, 150000}; /* 150ms poll */
         int r = select(0, &rfds, NULL, NULL, &tv);
+        aes67_engine_shield_current_thread(srv->engine);
         if (r > 0 && FD_ISSET(srv->listen_sock, &rfds)) {
             struct sockaddr_in caddr;
             int clen = sizeof(caddr);

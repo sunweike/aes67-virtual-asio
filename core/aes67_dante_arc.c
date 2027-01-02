@@ -236,7 +236,23 @@ static void remove_appdata_file(const char *ascii_name) {
 }
 #endif
 
+#ifdef _WIN32
+/* In-memory cache of auto_route_binding.ini (zero SSD disk reads during steady-state watchdog checks!) */
+static struct {
+    int      valid;
+    int      has_profile;
+    FILETIME last_write;
+    char     ip[32];
+    uint16_t port;
+    int      rx_cnt;
+    int      map[AES67_ARC_MAX_RX];
+} s_wd_cache;
+#endif
+
 static void save_watchdog_profile(const Aes67ArcDevice *dev, const int *rx_to_local_ch) {
+#ifdef _WIN32
+    s_wd_cache.valid = 0;
+#endif
     if (!dev || dev->rx_count <= 0 || !rx_to_local_ch) return;
     int any_aes67 = 0;
     for (int i = 0; i < dev->rx_count; i++) {
@@ -260,38 +276,77 @@ static void save_watchdog_profile(const Aes67ArcDevice *dev, const int *rx_to_lo
 }
 
 static void clear_watchdog_profile(void) {
+#ifdef _WIN32
+    s_wd_cache.valid = 0;
+#endif
     remove_appdata_file("auto_route_binding.ini");
 }
 
 static int load_watchdog_profile(char *out_ip, int ip_sz, uint16_t *out_port,
                                  int *out_rx_cnt, int *out_map) {
+#ifdef _WIN32
+    wchar_t wpath[MAX_PATH] = {0};
+    get_appdata_file_wpath(L"auto_route_binding.ini", wpath, MAX_PATH);
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
+        s_wd_cache.valid = 1;
+        s_wd_cache.has_profile = 0;
+        memset(&s_wd_cache.last_write, 0, sizeof(s_wd_cache.last_write));
+        return -1;
+    }
+    if (s_wd_cache.valid &&
+        CompareFileTime(&s_wd_cache.last_write, &fad.ftLastWriteTime) == 0) {
+        if (!s_wd_cache.has_profile) return -1;
+        if (out_ip && ip_sz > 0) snprintf(out_ip, (size_t)ip_sz, "%s", s_wd_cache.ip);
+        if (out_port)   *out_port = s_wd_cache.port;
+        if (out_rx_cnt) *out_rx_cnt = s_wd_cache.rx_cnt;
+        if (out_map)    memcpy(out_map, s_wd_cache.map, sizeof(int) * AES67_ARC_MAX_RX);
+        return 0;
+    }
+#endif
     FILE *fp = open_appdata_file("auto_route_binding.ini", NULL, "rb");
     if (!fp) return -1;
 
     int active = 0;
-    if (out_ip && ip_sz > 0) out_ip[0] = '\0';
-    if (out_port) *out_port = AES67_ARC_DEFAULT_PORT;
-    if (out_rx_cnt) *out_rx_cnt = 0;
-    if (out_map) memset(out_map, 0, sizeof(int) * AES67_ARC_MAX_RX);
+    char tmp_ip[32] = {0};
+    uint16_t tmp_port = AES67_ARC_DEFAULT_PORT;
+    int tmp_cnt = 0;
+    int tmp_map[AES67_ARC_MAX_RX] = {0};
 
     char line[256];
     while (fgets(line, sizeof(line), fp)) {
         char *cr = strpbrk(line, "\r\n");
         if (cr) *cr = '\0';
         if (strncmp(line, "active=", 7) == 0) active = atoi(line + 7);
-        else if (strncmp(line, "ip=", 3) == 0 && out_ip) snprintf(out_ip, (size_t)ip_sz, "%.31s", line + 3);
-        else if (strncmp(line, "port=", 5) == 0 && out_port) *out_port = (uint16_t)atoi(line + 5);
-        else if (strncmp(line, "rx_count=", 9) == 0 && out_rx_cnt) *out_rx_cnt = atoi(line + 9);
-        else if (strncmp(line, "rx", 2) == 0 && out_map) {
+        else if (strncmp(line, "ip=", 3) == 0) snprintf(tmp_ip, sizeof(tmp_ip), "%.31s", line + 3);
+        else if (strncmp(line, "port=", 5) == 0) tmp_port = (uint16_t)atoi(line + 5);
+        else if (strncmp(line, "rx_count=", 9) == 0) tmp_cnt = atoi(line + 9);
+        else if (strncmp(line, "rx", 2) == 0) {
             char *eq = strchr(line + 2, '=');
             if (eq) {
                 int idx = atoi(line + 2);
-                if (idx >= 0 && idx < AES67_ARC_MAX_RX) out_map[idx] = atoi(eq + 1);
+                if (idx >= 0 && idx < AES67_ARC_MAX_RX) tmp_map[idx] = atoi(eq + 1);
             }
         }
     }
     fclose(fp);
-    return (active && out_ip && out_ip[0]) ? 0 : -1;
+
+    int ok = (active && tmp_ip[0]) ? 1 : 0;
+#ifdef _WIN32
+    s_wd_cache.last_write = fad.ftLastWriteTime;
+    s_wd_cache.has_profile = ok;
+    snprintf(s_wd_cache.ip, sizeof(s_wd_cache.ip), "%s", tmp_ip);
+    s_wd_cache.port = tmp_port;
+    s_wd_cache.rx_cnt = tmp_cnt;
+    memcpy(s_wd_cache.map, tmp_map, sizeof(tmp_map));
+    s_wd_cache.valid = 1;
+#endif
+    if (!ok) return -1;
+    if (out_ip && ip_sz > 0) snprintf(out_ip, (size_t)ip_sz, "%s", tmp_ip);
+    if (out_port)   *out_port = tmp_port;
+    if (out_rx_cnt) *out_rx_cnt = tmp_cnt;
+    if (out_map)    memcpy(out_map, tmp_map, sizeof(tmp_map));
+    return 0;
 }
 
 static void add_candidate_ip(char cands[][32], uint16_t *ports, int *num,

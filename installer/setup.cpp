@@ -35,7 +35,7 @@ using namespace Gdiplus;
 
 typedef LONG (NTAPI *PFN_RtlDecompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG);
 
-#define APP_VERSION_STR   L"3.9.0"
+#define APP_VERSION_STR   L"3.9.2"
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define NATIVE_ASIO_DLL   L"aes67_asio_arm64.dll"
 #else
@@ -742,7 +742,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     int sy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
 
     g_hwnd = CreateWindowExW(0, wc.lpszClassName,
-                             L"AES67 虚拟声卡 Studio v3.9 安装程序",
+                             L"AES67 虚拟声卡 Studio v3.9.2 安装程序",
                              style, sx, sy, ww, wh, NULL, NULL, hInst, NULL);
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);

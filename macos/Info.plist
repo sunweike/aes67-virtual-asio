@@ -15,9 +15,9 @@
     <key>CFBundlePackageType</key>
     <string>BNDL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.9.0</string>
+    <string>3.9.2</string>
     <key>CFBundleVersion</key>
-    <string>3.9.0</string>
+    <string>3.9.2</string>
     <key>CFPlugInFactories</key>
     <dict>
         <key>7A3E67C1-4800-4E24-A670-8F21D0E4B203</key>

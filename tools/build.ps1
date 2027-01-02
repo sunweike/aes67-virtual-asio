@@ -1,9 +1,9 @@
-# Build standalone AES67 Virtual Soundcard Studio v3.9.0 (Windows x64 + x86 WOW64 ASIO / Windows ARM64)
+# Build standalone AES67 Virtual Soundcard Studio v3.9.2 (Windows x64 + x86 WOW64 ASIO / Windows ARM64)
 # Zero third-party runtime DLL dependencies (100% static link).
 param(
     [ValidateSet('x64', 'arm64')]
     [string]$Arch = 'x64',
-    [string]$Version = '3.9.0'
+    [string]$Version = '3.9.2'
 )
 $ErrorActionPreference = 'Stop'
 

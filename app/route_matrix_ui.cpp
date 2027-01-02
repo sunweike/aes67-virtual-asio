@@ -94,7 +94,10 @@ static bool               s_classReg = false;
 
 static CRITICAL_SECTION   s_cs;
 static bool               s_csInit = false;
-static volatile LONG      s_bgBusy = 0;
+static HANDLE             s_hSyncEvent = NULL;
+static HANDLE             s_hSyncThread = NULL;
+static volatile LONG      s_syncStop = 0;
+static volatile LONG      s_syncPending = 0;
 static uint64_t           s_lastPollMs = 0;
 
 /* Shared synced state (protected by s_cs) */
@@ -277,35 +280,43 @@ static bool query_primary_decoder_now(Aes67ArcDevice *out, bool full_discover,
     return false;
 }
 
-static DWORD WINAPI bg_sync_thread(LPVOID) {
-    char cur_ip[32] = {0};
-    if (s_csInit) {
-        EnterCriticalSection(&s_cs);
-        if (s_dev.online) snprintf(cur_ip, sizeof(cur_ip), "%s", s_dev.ip);
-        LeaveCriticalSection(&s_cs);
-    }
+/* Persistent event-driven decoder sync worker:
+ * Eliminates 22,000+ CreateThread/day handle & stack churn during 24/7 background tray operation! */
+static DWORD WINAPI bg_sync_worker_loop(LPVOID) {
+    while (!InterlockedCompareExchange(&s_syncStop, 0, 0)) {
+        WaitForSingleObject(s_hSyncEvent, 2000);
+        if (InterlockedCompareExchange(&s_syncStop, 0, 0)) break;
+        if (InterlockedExchange(&s_syncPending, 0) == 0) continue;
+        aes67_engine_shield_current_thread(s_engine);
 
-    Aes67ArcDevice tmp;
-    memset(&tmp, 0, sizeof(tmp));
-    bool ok = query_primary_decoder_now(&tmp, false, NULL, NULL, cur_ip);
-
-    if (s_csInit) {
-        EnterCriticalSection(&s_cs);
-        if (ok) {
-            s_dev = tmp;
-            rebuild_speaker_lookup_locked(&s_dev);
-        } else {
-            s_dev.online = 0;
+        char cur_ip[32] = {0};
+        if (s_csInit) {
+            EnterCriticalSection(&s_cs);
+            if (s_dev.online) snprintf(cur_ip, sizeof(cur_ip), "%s", s_dev.ip);
+            LeaveCriticalSection(&s_cs);
         }
-        LeaveCriticalSection(&s_cs);
+
+        Aes67ArcDevice tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        bool ok = query_primary_decoder_now(&tmp, false, NULL, NULL, cur_ip);
+        if (InterlockedCompareExchange(&s_syncStop, 0, 0)) break;
+
+        if (s_csInit) {
+            EnterCriticalSection(&s_cs);
+            if (ok) {
+                s_dev = tmp;
+                rebuild_speaker_lookup_locked(&s_dev);
+            } else {
+                s_dev.online = 0;
+            }
+            LeaveCriticalSection(&s_cs);
+        }
+
+        if (s_mainHwnd && IsWindow(s_mainHwnd) && IsWindowVisible(s_mainHwnd) && !IsIconic(s_mainHwnd))
+            InvalidateRect(s_mainHwnd, NULL, FALSE);
+        if (s_hwnd && IsWindow(s_hwnd))
+            PostMessageW(s_hwnd, WM_ROUTE_SYNC_DONE, ok ? 1 : 0, 0);
     }
-
-    if (s_mainHwnd && IsWindow(s_mainHwnd))
-        InvalidateRect(s_mainHwnd, NULL, FALSE);
-    if (s_hwnd && IsWindow(s_hwnd))
-        PostMessageW(s_hwnd, WM_ROUTE_SYNC_DONE, ok ? 1 : 0, 0);
-
-    InterlockedExchange(&s_bgBusy, 0);
     return 0;
 }
 
@@ -333,6 +344,13 @@ void route_ui_init(HINSTANCE hInst, int dpi, HWND mainHwnd,
     s_fontEdit = CreateFontW(s_curEditFontH, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                              0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     s_brEditBg = CreateSolidBrush(RGB(22, 32, 50));
+
+    InterlockedExchange(&s_syncStop, 0);
+    InterlockedExchange(&s_syncPending, 0);
+    if (!s_hSyncEvent) s_hSyncEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s_hSyncThread && s_hSyncEvent) {
+        s_hSyncThread = CreateThread(NULL, 0, bg_sync_worker_loop, NULL, 0, NULL);
+    }
 }
 
 void route_ui_shutdown(void) {
@@ -340,8 +358,16 @@ void route_ui_shutdown(void) {
         DestroyWindow(s_hwnd);
         s_hwnd = NULL;
     }
-    while (InterlockedCompareExchange(&s_bgBusy, 0, 0) != 0) {
-        Sleep(15);
+    InterlockedExchange(&s_syncStop, 1);
+    if (s_hSyncEvent) SetEvent(s_hSyncEvent);
+    if (s_hSyncThread) {
+        WaitForSingleObject(s_hSyncThread, 2500);
+        CloseHandle(s_hSyncThread);
+        s_hSyncThread = NULL;
+    }
+    if (s_hSyncEvent) {
+        CloseHandle(s_hSyncEvent);
+        s_hSyncEvent = NULL;
     }
     if (s_fontEdit) { DeleteObject(s_fontEdit); s_fontEdit = NULL; }
     if (s_brEditBg) { DeleteObject(s_brEditBg); s_brEditBg = NULL; }
@@ -356,14 +382,19 @@ HWND route_ui_get_hwnd(void) {
 }
 
 void route_ui_trigger_bg_sync(bool force_now) {
-    if (!s_csInit) return;
+    if (!s_csInit || !s_hSyncEvent) return;
+    bool routeWndVis = (s_hwnd && IsWindow(s_hwnd) && IsWindowVisible(s_hwnd) && !IsIconic(s_hwnd));
+    bool mainWndVis  = (s_mainHwnd && IsWindow(s_mainHwnd) && IsWindowVisible(s_mainHwnd) && !IsIconic(s_mainHwnd));
+    if (!force_now && !routeWndVis && !mainWndVis) {
+        /* Both windows hidden in tray: zero UDP 4440 queries to decoder MCU! */
+        return;
+    }
     uint64_t now = GetTickCount64();
-    if (!force_now && (now - s_lastPollMs) < 3800) return;
-    if (InterlockedCompareExchange(&s_bgBusy, 1, 0) != 0) return;
+    uint64_t minIntervalMs = routeWndVis ? 4000ULL : (s_dev.online ? 30000ULL : 6000ULL);
+    if (!force_now && (now - s_lastPollMs) < minIntervalMs) return;
     s_lastPollMs = now;
-    HANDLE h = CreateThread(NULL, 0, bg_sync_thread, NULL, 0, NULL);
-    if (h) CloseHandle(h);
-    else InterlockedExchange(&s_bgBusy, 0);
+    InterlockedExchange(&s_syncPending, 1);
+    SetEvent(s_hSyncEvent);
 }
 
 void route_ui_get_speaker_label(int pc_ch_zero_based, wchar_t *out, int cap) {

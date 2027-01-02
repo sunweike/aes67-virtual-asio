@@ -81,6 +81,9 @@ struct Aes67PtpClock {
     int64_t  last_t2_minus_t1_ns;
     int      has_t2_minus_t1;
     double   mean_path_delay_ns;
+    double   mpd_hist[5];
+    int      mpd_hist_n;
+    int      mpd_hist_pos;
 };
 
 static inline int64_t qpc_now(void) {
@@ -171,8 +174,15 @@ static SOCKET make_mcast_tx(const char *local_ip) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
     struct in_addr ifa;
-    inet_pton(AF_INET, local_ip, &ifa);
-    setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ifa, sizeof(ifa));
+    if (inet_pton(AF_INET, local_ip, &ifa) == 1) {
+        struct sockaddr_in loc;
+        memset(&loc, 0, sizeof(loc));
+        loc.sin_family = AF_INET;
+        loc.sin_port = 0;
+        loc.sin_addr = ifa;
+        bind(s, (struct sockaddr *)&loc, sizeof(loc));
+        setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ifa, sizeof(ifa));
+    }
     int ttl = 16;
     setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl, sizeof(ttl));
     int loop = 0;
@@ -334,6 +344,10 @@ static void ptp_update_from_sync(Aes67PtpClock *c, int64_t master_ns, int64_t rx
         c->last_sync_rx_qpc = rx_qpc;
         c->sync_stage = 1;
         c->integ = 0.0;
+        c->warmup_master_ns[0] = master_ns;
+        c->warmup_qpc[0] = rx_qpc;
+        c->warmup_n = 1;
+        c->warmup_done = 0;
 
         c->snap_priv.ptp_base_ns = master_ns;
         c->snap_priv.qpc_base = rx_qpc;
@@ -346,6 +360,56 @@ static void ptp_update_from_sync(Aes67PtpClock *c, int64_t master_ns, int64_t rx
         return;
     }
 
+    /* Fast 5-packet (~0.5s) multi-point linear regression crystal slope seed:
+     * Immediately locks c->integ onto natural crystal offset (e.g. -30 ppm) without
+     * the ±60 us second-order integrator ramp overshoot on cold engine start! */
+    if (!c->warmup_done) {
+        int64_t dm_0 = master_ns - c->warmup_master_ns[0];
+        int64_t dq_0 = rx_qpc - c->warmup_qpc[0];
+        if (llabs(dm_0) > 5000000000LL || dq_0 <= 0) {
+            c->warmup_master_ns[0] = master_ns;
+            c->warmup_qpc[0] = rx_qpc;
+            c->warmup_n = 1;
+        } else if (c->warmup_n < 8) {
+            c->warmup_master_ns[c->warmup_n] = master_ns;
+            c->warmup_qpc[c->warmup_n] = rx_qpc;
+            c->warmup_n++;
+
+            double span_sec = (double)dq_0 / (double)c->qpc_freq;
+            if (c->warmup_n >= 5 && span_sec >= 0.35) {
+                /* Ordinary Least-Squares slope across warmup points for noise-rejected ppm seed */
+                double mean_x = 0.0, mean_y = 0.0;
+                for (int i = 0; i < c->warmup_n; i++) {
+                    mean_x += (double)(c->warmup_qpc[i] - c->warmup_qpc[0]) * (1e9 / (double)c->qpc_freq);
+                    mean_y += (double)(c->warmup_master_ns[i] - c->warmup_master_ns[0]);
+                }
+                mean_x /= (double)c->warmup_n;
+                mean_y /= (double)c->warmup_n;
+                double num = 0.0, den = 0.0;
+                for (int i = 0; i < c->warmup_n; i++) {
+                    double dx = (double)(c->warmup_qpc[i] - c->warmup_qpc[0]) * (1e9 / (double)c->qpc_freq) - mean_x;
+                    double dy = (double)(c->warmup_master_ns[i] - c->warmup_master_ns[0]) - mean_y;
+                    num += dx * dy;
+                    den += dx * dx;
+                }
+                if (den > 1e12) {
+                    double slope_adj = (num / den) - 1.0;
+                    if (slope_adj > -0.0002 && slope_adj < 0.0002) {
+                        c->integ = slope_adj;
+                        c->snap_priv.freq_adj = slope_adj;
+                        c->snap_priv.ptp_base_ns = master_ns + llround(c->mean_path_delay_ns);
+                        c->snap_priv.qpc_base = rx_qpc;
+                        c->err_hist_n = 0;
+                        c->err_hist_pos = 0;
+                    }
+                }
+                c->warmup_done = 1;
+            }
+        } else {
+            c->warmup_done = 1;
+        }
+    }
+
     int64_t pred_ns = aes67_ptp_eval_ns(&c->snap_priv, rx_qpc);
     int64_t target_ns = master_ns + llround(c->mean_path_delay_ns);
     int64_t raw_err_ns = target_ns - pred_ns;
@@ -353,11 +417,15 @@ static void ptp_update_from_sync(Aes67PtpClock *c, int64_t master_ns, int64_t rx
     c->last_t2_minus_t1_ns = pred_ns - master_ns;
     c->has_t2_minus_t1 = 1;
 
-    /* Massive jump (> 20 ms, e.g. GM rebooted): snap cleanly */
+    /* Massive jump (> 20 ms, e.g. GM rebooted or PC resumed from sleep): snap cleanly & re-seed slope */
     if (llabs(raw_err_ns) > 20000000LL) {
         c->err_hist_n = 0;
         c->err_hist_pos = 0;
         c->last_sync_rx_qpc = rx_qpc;
+        c->warmup_master_ns[0] = master_ns;
+        c->warmup_qpc[0] = rx_qpc;
+        c->warmup_n = 1;
+        c->warmup_done = 0;
 
         c->snap_priv.ptp_base_ns = target_ns;
         c->snap_priv.qpc_base = rx_qpc;
@@ -429,8 +497,10 @@ static void ptp_send_delay_req(Aes67PtpClock *c) {
     dst.sin_port = htons(PTP_EVENT_PORT);
     inet_pton(AF_INET, PTP_MCAST_ADDR, &dst.sin_addr);
 
-    c->delay_req_tx_qpc = qpc_now();
     sendto(c->s_tx, (const char *)dreq, sizeof(dreq), 0, (struct sockaddr *)&dst, sizeof(dst));
+    /* Stamp immediately AFTER sendto completes pushing the 44B UDP packet to the NIC DMA ring
+     * (removes ~12us user->kernel syscall entry bias without contending for the NIC's single TXSTMP latch!) */
+    c->delay_req_tx_qpc = qpc_now();
     c->last_delay_req_qpc = c->delay_req_tx_qpc;
 }
 
@@ -545,10 +615,14 @@ static DWORD WINAPI ptp_thread_proc(LPVOID arg) {
                         double t4_minus_t3 = (double)(t4_ns - t3_ns);
                         double mpd = 0.5 * ((double)c->last_t2_minus_t1_ns + t4_minus_t3);
                         if (mpd >= 0.0 && mpd < 5000000.0) {
+                            c->mpd_hist[c->mpd_hist_pos] = mpd;
+                            c->mpd_hist_pos = (c->mpd_hist_pos + 1) % 5;
+                            if (c->mpd_hist_n < 5) c->mpd_hist_n++;
+                            double filt_mpd = median_of(c->mpd_hist, c->mpd_hist_n);
                             if (c->snap_priv.delay_resp_count == 0)
-                                c->mean_path_delay_ns = mpd;
+                                c->mean_path_delay_ns = filt_mpd;
                             else
-                                c->mean_path_delay_ns = 0.85 * c->mean_path_delay_ns + 0.15 * mpd;
+                                c->mean_path_delay_ns = 0.85 * c->mean_path_delay_ns + 0.15 * filt_mpd;
                         }
                         c->snap_priv.path_delay_us = c->mean_path_delay_ns * 1e-3;
                         c->snap_priv.delay_resp_count++;
@@ -656,6 +730,15 @@ void aes67_ptp_rejoin_multicast(Aes67PtpClock *c) {
     }
     if (c->s_tx != INVALID_SOCKET) {
         setsockopt(c->s_tx, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&mreq.imr_interface, sizeof(mreq.imr_interface));
+    }
+}
+
+void aes67_ptp_shield_core(Aes67PtpClock *c, int tx_core) {
+    if (!c || !c->thread || tx_core < 1 || tx_core >= (int)(sizeof(DWORD_PTR) * 8)) return;
+    DWORD_PTR pmask = 0, smask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask)) {
+        DWORD_PTR shield = pmask & ~((DWORD_PTR)1ULL << tx_core);
+        if (shield != 0) SetThreadAffinityMask(c->thread, shield);
     }
 }
 

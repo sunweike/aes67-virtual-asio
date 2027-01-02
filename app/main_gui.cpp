@@ -43,7 +43,7 @@ using namespace Gdiplus;
 #define TIMER_UI_REFRESH  1
 #define TIMER_AUTO_ROUTER 2
 
-#define STUDIO_VER_WSTR   L"v3.9.0"
+#define STUDIO_VER_WSTR   L"v3.9.2"
 
 #define ID_TRAY_SHOW      1001
 #define ID_TRAY_TOGGLE    1002
@@ -148,6 +148,7 @@ static inline int cur_base_h(void) { return g_pro_mode ? BASE_H_PRO : BASE_H_SIM
 static HWND            g_hwnd = NULL;
 static HINSTANCE       g_hInst = NULL;
 static UINT            g_msgShow = 0;
+static UINT            g_msgTaskbarCreated = 0;
 static ULONG_PTR       g_gdiplusToken = 0;
 static int             g_dpi = 96;
 static float           g_uiScale = 1.0f;
@@ -1160,31 +1161,45 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         if (g_preview_mock && !shm) {
             if (!s_mockShm) s_mockShm = (Aes67Shm *)calloc(1, sizeof(Aes67Shm));
             if (s_mockShm) {
-                s_mockShm->engine_running = 1;
-                s_mockShm->ptp_locked = 1;
-                s_mockShm->ts_source = 2;
-                s_mockShm->tx_core_id = 10;
-                s_mockShm->sample_rate = g_cfg.sample_rate;
-                s_mockShm->num_channels = g_cfg.num_channels;
-                s_mockShm->master_vol_db = g_cfg.master_vol_db;
-                s_mockShm->max_vol_db = g_cfg.max_vol_db;
-                s_mockShm->anticlip_enabled = g_cfg.anticlip_enabled;
-                s_mockShm->test_tone_channel = -1;
-                s_mockShm->ptp_offset_us = -0.8;
-                s_mockShm->ptp_drift_ppm = 4.12;
-                s_mockShm->ptp_path_delay_us = 124.5;
-                s_mockShm->hw_hb_online = 1;
-                s_mockShm->hw_fpga_max_lat_us = 20.8;
-                s_mockShm->num_flows = 2;
-                s_mockShm->wire_bitrate_mbps = 14.8;
-                s_mockShm->packet_payload_bytes = 1164;
-                s_mockShm->tx_packets_sent = 128400;
-                s_mockShm->rtp_port = 5004;
-                strcpy(s_mockShm->ptp_gm_ip, "169.254.8.22");
-                strcpy(s_mockShm->ptp_gm_id, "00-1D-C1-FF-FE-08-16-00");
-                strcpy(s_mockShm->stream_names[0], "AES67VSC-Ch1-8");
-                strcpy(s_mockShm->flow_ips[0], "239.69.10.1");
-                for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++) s_mockShm->peak_db[c] = -120.0f;
+                HANDLE hLive = OpenFileMappingW(FILE_MAP_READ, FALSE, AES67VSC_SHM_NAME);
+                const Aes67Shm *liveMap = hLive ? (const Aes67Shm *)MapViewOfFile(hLive, FILE_MAP_READ, 0, 0, sizeof(Aes67Shm)) : NULL;
+                if (liveMap && liveMap->magic == AES67VSC_SHM_MAGIC && liveMap->engine_running) {
+                    memcpy(s_mockShm, (const void *)liveMap, offsetof(Aes67Shm, ring));
+                } else {
+                    s_mockShm->engine_running = 1;
+                    s_mockShm->ptp_locked = 1;
+                    s_mockShm->ts_source = 2;
+                    s_mockShm->tx_ts_source = 2;
+                    s_mockShm->tx_send_us = 6.4f;
+                    s_mockShm->tx_core_id = 10;
+                    s_mockShm->tx_jitter_p50_us = 0.58;
+                    s_mockShm->tx_jitter_p99_us = 5.92;
+                    s_mockShm->tx_jitter_p999_us = 14.80;
+                    s_mockShm->tx_jitter_max_us = 17.60;
+                    s_mockShm->sample_rate = g_cfg.sample_rate;
+                    s_mockShm->num_channels = g_cfg.num_channels;
+                    s_mockShm->master_vol_db = g_cfg.master_vol_db;
+                    s_mockShm->max_vol_db = g_cfg.max_vol_db;
+                    s_mockShm->anticlip_enabled = g_cfg.anticlip_enabled;
+                    s_mockShm->test_tone_channel = -1;
+                    s_mockShm->ptp_offset_us = -0.8;
+                    s_mockShm->ptp_drift_ppm = 4.12;
+                    s_mockShm->ptp_path_delay_us = 124.5;
+                    s_mockShm->hw_hb_online = 1;
+                    s_mockShm->hw_fpga_max_lat_us = 41.7;
+                    s_mockShm->num_flows = 2;
+                    s_mockShm->wire_bitrate_mbps = 14.8;
+                    s_mockShm->packet_payload_bytes = 1164;
+                    s_mockShm->tx_packets_sent = 128400;
+                    s_mockShm->rtp_port = 5004;
+                    strcpy(s_mockShm->ptp_gm_ip, "169.254.8.22");
+                    strcpy(s_mockShm->ptp_gm_id, "00-1D-C1-FF-FE-08-16-00");
+                    strcpy(s_mockShm->stream_names[0], "AES67VSC-Ch1-8");
+                    strcpy(s_mockShm->flow_ips[0], "239.69.10.1");
+                    for (int c = 0; c < AES67VSC_MAX_CHANNELS; c++) s_mockShm->peak_db[c] = -120.0f;
+                }
+                if (liveMap) UnmapViewOfFile(liveMap);
+                if (hLive) CloseHandle(hLive);
                 shm = s_mockShm;
             }
         }
@@ -1535,11 +1550,13 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
         RectF rcB(SF(16) + cardW + gap, SF(340), cardW, cardH);
         fill_round_rect(g, rcB, SF(10), brCard);
         draw_round_rect(g, rcB, SF(10), penCard);
-        g.DrawString(L"端到端硬实时发包抖动 & 解码器 FPGA 实测收流", -1, &fSmall, PointF(rcB.X + SF(14), rcB.Y + SF(8)), &brAccentCyan);
+        g.DrawString(L"PC 物理网口发包抖动 (TX硬戳) & 解码器 FPGA 实测收流", -1, &fSmall, PointF(rcB.X + SF(14), rcB.Y + SF(8)), &brAccentCyan);
         if (running && shm) {
-            char j1[160];
-            snprintf(j1, sizeof(j1), "发端 P50 %.1fus  P99 %.1fus  P99.9 %.1fus  峰值 %.1fus",
-                     shm->tx_jitter_p50_us, shm->tx_jitter_p99_us, shm->tx_jitter_p999_us, shm->tx_jitter_max_us);
+            const char *tx_tag = (shm->tx_ts_source == 2) ? "1588物理TX戳"
+                               : ((shm->tx_ts_source == 1) ? "NDIS内核TX戳" : "发后QPC实测");
+            char j1[180];
+            snprintf(j1, sizeof(j1), "网口 P50 %.2fus · P99 %.2fus · 峰值 %.1fus [%s]",
+                     shm->tx_jitter_p50_us, shm->tx_jitter_p99_us, shm->tx_jitter_max_us, tx_tag);
             StringFormat cardLineSf;
             cardLineSf.SetAlignment(StringAlignmentNear);
             cardLineSf.SetLineAlignment(StringAlignmentCenter);
@@ -1549,15 +1566,16 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
                          RectF(rcB.X + SF(14), rcB.Y + SF(25), cardW - SF(24), SF(19)), &cardLineSf, &brTextMain);
 
             if (shm->hw_hb_online) {
-                char hbLine[180];
-                snprintf(hbLine, sizeof(hbLine), "FPGA实测收包抖动 %.1f us  ·  硬件迟到/丢包 %lld  ·  %s%d",
+                char hbLine[200];
+                snprintf(hbLine, sizeof(hbLine), "FPGA收端 %.1fus · 迟到丢包 %lld · 内核发包 %.1fus · %s%d",
                          shm->hw_fpga_max_lat_us,
                          (long long)(shm->hw_fpga_late_pkts + shm->hw_rx_err_pkts),
-                         (shm->tx_core_id >= 0) ? "隔离核 Core " : "多核 ",
+                         shm->tx_send_us,
+                         (shm->tx_core_id >= 0) ? "Core " : "多核 ",
                          (shm->tx_core_id >= 0) ? (int)shm->tx_core_id : 0);
                 bool hwClean = (shm->hw_fpga_late_pkts == 0 && shm->hw_rx_err_pkts == 0);
                 g.DrawString(utf8_to_wide(hbLine).c_str(), -1, &fSmall,
-                             PointF(rcB.X + SF(14), rcB.Y + SF(47)),
+                             RectF(rcB.X + SF(14), rcB.Y + SF(45), cardW - SF(24), SF(19)), &cardLineSf,
                              hwClean ? &brAccentGreen : &brAccentAmber);
             } else {
                 REAL barX = rcB.X + SF(14), barY = rcB.Y + SF(51), barW = cardW - SF(142), barH = SF(7);
@@ -2127,8 +2145,10 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
             fill_round_rect(g, infoRc, SF(10), brInfo);
             draw_round_rect(g, infoRc, SF(10), penInfo);
 
-            const wchar_t *tsDesc = (shm && shm->ts_source == 2) ? L"IEEE 1588 网卡硅片硬件时间戳"
-                                  : ((shm && shm->ts_source == 1) ? L"NDIS 内核高精度时间戳" : L"高精度 QPC 硬件计时器");
+            const wchar_t *tsDesc = (shm && shm->ts_source == 2 && shm->tx_ts_source == 2)
+                                  ? L"IEEE 1588 网卡硅片收发双硬件戳"
+                                  : ((shm && shm->ts_source == 2) ? L"IEEE 1588 网卡硅片硬件时间戳"
+                                  : ((shm && shm->ts_source == 1) ? L"NDIS 内核高精度时间戳" : L"高精度 QPC 硬件计时器"));
             wchar_t rowDrv[160], rowApi[160], rowPath[MAX_PATH + 32];
             _snwprintf(rowDrv, 160, L"%ls  ·  时钟源: %ls",
                        g_asio_registered ? L"✓ 64/32 位 ASIO 驱动已注册" : L"⚠ ASIO 驱动尚未注册", tsDesc);
@@ -2138,7 +2158,7 @@ static void render_studio_ui(HDC dstDC, int clientW, int clientH) {
 
             const wchar_t *keys[5] = { L"当前版本", L"安装目录", L"驱动与时钟", L"本机联动", L"开源许可" };
             const wchar_t *vals[5] = {
-                L"v3.9.0 (Windows 64-bit Native · 全链路音质电源体检与防节流版)",
+                L"v3.9.2 (Windows 64-bit Native · 双套接字1588硬戳与智能零耗版)",
                 rowPath,
                 rowDrv,
                 rowApi,
@@ -2511,12 +2531,31 @@ static void handle_canvas_click(HWND hwnd, int id, RectF zoneRc) {
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == g_msgShow && g_msgShow != 0) {
+        if (aes67_engine_shm(g_engine)) aes67_engine_shm(g_engine)->ui_visible = 1;
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
         return 0;
     }
+    if (msg == g_msgTaskbarCreated && g_msgTaskbarCreated != 0) {
+        /* Self-heal system tray icon automatically if Windows explorer.exe restarts */
+        g_trayAdded = false;
+        g_lastTrayState = -1;
+        add_tray_icon(hwnd);
+        update_tray_state();
+        return 0;
+    }
 
     switch (msg) {
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            /* Auto-rejoin PTPv2/ConMon IGMP multicast, burst SAP & heal routes after Sleep/Hibernate */
+            refresh_nics();
+            aes67_engine_notify_power_resume(g_engine);
+            route_ui_trigger_bg_sync(true);
+            refresh_sys_health();
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return TRUE;
     case WM_CREATE: {
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
@@ -2599,6 +2638,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_TIMER:
         if (wParam == TIMER_UI_REFRESH) {
+            static int s_lastShieldCore = -2;
+            Aes67Shm *curShm = aes67_engine_shm(g_engine);
+            if (curShm && curShm->tx_core_id >= 1 && curShm->tx_core_id != s_lastShieldCore) {
+                if (aes67_engine_shield_current_thread(g_engine))
+                    s_lastShieldCore = curShm->tx_core_id;
+            }
             if (g_tour_active) {
                 if (!aes67_engine_is_running(g_engine)) {
                     g_tour_active = false;
@@ -2651,6 +2696,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 }
             }
             int visTier = compute_window_visibility_tier(hwnd);
+            {
+                Aes67Shm *shmVis = aes67_engine_shm(g_engine);
+                if (shmVis) {
+                    int anyUiVis = (visTier > 0 || sys_health_get_hwnd() != NULL || route_ui_get_hwnd() != NULL) ? 1 : 0;
+                    shmVis->ui_visible = anyUiVis;
+                }
+            }
             if (visTier > 0) {
                 g_uiTimerTick++;
                 Aes67Shm *shm = aes67_engine_shm(g_engine);
@@ -2759,12 +2811,44 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         break;
 
-    case WM_KEYDOWN:
+    case WM_KEYDOWN: {
         if (wParam == VK_ESCAPE && g_about_open) {
             open_about_modal(hwnd, false);
             return 0;
         }
+        if (wParam == VK_ESCAPE && g_openDropId != CWID_NONE) {
+            close_dropdown_overlay();
+            return 0;
+        }
+        /* Studio quick hotkeys when not typing inside a child EDIT box */
+        HWND foc = GetFocus();
+        bool inEdit = false;
+        for (size_t i = 0; i < g_editPills.size(); i++) {
+            if (g_editPills[i].hwnd == foc) { inEdit = true; break; }
+        }
+        if (!inEdit && !g_about_open) {
+            Aes67Shm *shm = aes67_engine_shm(g_engine);
+            int curDim = shm ? shm->master_dim : 0;
+            if (wParam == 'M') {
+                apply_gui_preamp_change(g_cfg.master_vol_db, g_cfg.max_vol_db, !g_cfg.master_mute, curDim, true);
+                return 0;
+            } else if (wParam == 'D') {
+                apply_gui_preamp_change(g_cfg.master_vol_db, g_cfg.max_vol_db, g_cfg.master_mute, !curDim, false);
+                return 0;
+            } else if (wParam == VK_UP) {
+                float next_db = (g_cfg.master_vol_db <= -78.0f) ? -60.0f : (g_cfg.master_vol_db + 1.5f);
+                apply_gui_preamp_change(next_db, g_cfg.max_vol_db, 0, curDim, false);
+                return 0;
+            } else if (wParam == VK_DOWN) {
+                apply_gui_preamp_change(g_cfg.master_vol_db - 1.5f, g_cfg.max_vol_db, g_cfg.master_mute, curDim, false);
+                return 0;
+            } else if (wParam == VK_F5) {
+                open_health_window(hwnd);
+                return 0;
+            }
+        }
         break;
+    }
 
     case WM_LBUTTONDOWN: {
         REAL mx = (REAL)GET_X_LPARAM(lParam);
@@ -2912,8 +2996,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_TRAYICON:
         if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
+            if (aes67_engine_shm(g_engine)) aes67_engine_shm(g_engine)->ui_visible = 1;
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
+            route_ui_trigger_bg_sync(false);
         } else if (lParam == WM_RBUTTONUP) {
             show_tray_menu(hwnd);
         }
@@ -2922,6 +3008,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_CLOSE:
         close_dropdown_overlay();
         ShowWindow(hwnd, SW_HIDE);
+        if (aes67_engine_shm(g_engine) && !sys_health_get_hwnd() && !route_ui_get_hwnd()) {
+            aes67_engine_shm(g_engine)->ui_visible = 0;
+        }
         return 0;
 
     case WM_DESTROY:
@@ -3007,6 +3096,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
     }
 
     g_msgShow = RegisterWindowMessageW(AES67VSC_SHOW_MSG_NAME);
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     HANDLE hMutex = NULL;
     if (!lpCmdLine || !wcsstr(lpCmdLine, L"--dump-ui-previews")) {
@@ -3119,6 +3209,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
         dumpHealthTab(1, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_health_power.png");
         dumpHealthTab(2, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_health_nic.png");
         dumpHealthTab(3, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_health_clock.png");
+        dumpHealthTab(4, L"F:\\kaifa\\aes67-virtual-asio\\docs\\studio_health_dsp.png");
         sh_destroy_backbuffer();
 
         ReleaseDC(NULL, sdc);
@@ -3171,6 +3262,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmd
                            NULL, NULL, hInst, NULL);
 
     bool start_min = (lpCmdLine && wcsstr(lpCmdLine, L"--minimized") != NULL) || g_cfg.start_minimized;
+    if (aes67_engine_shm(g_engine)) aes67_engine_shm(g_engine)->ui_visible = start_min ? 0 : 1;
     ShowWindow(g_hwnd, start_min ? SW_HIDE : nCmdShow);
     UpdateWindow(g_hwnd);
     if (lpCmdLine && wcsstr(lpCmdLine, L"--open-router")) {

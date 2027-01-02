@@ -6,7 +6,7 @@
 
 **一根网线直连全景声影院与录音棚的全平台虚拟声卡**
 
-免装 DVS · 免装 Dante Controller · 1–64 通道全景声 · 32-bit 无损数字前级 · 12 项全链路音质电源体检
+免装 DVS · 免装 Dante Controller · 1–64 通道全景声 · 32-bit 无损数字前级 · 20 项全链路音质电源与双端硬抖动体检
 
 [![最新版本](https://img.shields.io/github/v/release/sunweike/aes67-virtual-asio?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=4f7cff)](../../releases)
 [![下载量](https://img.shields.io/github/downloads/sunweike/aes67-virtual-asio/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&color=2ea44f)](../../releases)
@@ -22,23 +22,23 @@
 
 [下载](#下载) · [亮点](#亮点) · [界面预览](#界面预览) · [全平台](#全平台) · [功能一览](#功能一览) · [视界 MPV 联动接口](docs/VISION_MPV_API.md) · [更新日志](CHANGELOG.md)
 
-<img src="docs/studio_simple.png" width="100%" alt="AES67 虚拟声卡 Studio v3.9.0 默认简洁模式主界面">
+<img src="docs/studio_simple.png" width="100%" alt="AES67 虚拟声卡 Studio v3.9.2 默认简洁模式主界面">
 
 </div>
 
-以前电脑用网线连接 Dante / AES67 多声道解码器或纯后级功放，既要花钱买 Audinate DVS 授权，又要另装笨重的 Dante Controller 配路由，还要自己翻手册改几十项 Windows 电源、PCIe 与网卡驱动高级参数，稍不注意切歌或全屏看电影还会爆音。**AES67 虚拟声卡 Studio** 把虚拟声卡驱动、**IEEE 1588 网卡硅片级硬实时发包（实测 `P50 = 0.00 µs / P99 = 0.00 µs`）**、内置解码器路由矩阵、32 位无损数字前级以及 **12 项全链路音质/电源波纹/时钟一键体检优化中心** 浓缩进一个不到 2 MB 的纯原生工作站里——**免费开源、零运行库依赖**，装上就能直接出声。
+以前电脑用网线连接 Dante / AES67 多声道解码器或纯后级功放，既要花钱买 Audinate DVS 授权，又要另装笨重的 Dante Controller 配路由，还要自己翻手册改几十项 Windows 电源、PCIe 与网卡驱动高级参数，稍不注意切歌或全屏看电影还会爆音。**AES67 虚拟声卡 Studio** 把虚拟声卡驱动、**双套接字 IEEE 1588 网卡硅片级预装瞬发引擎（物理网口实测 `P50 = 0.38 µs / P99 = 8.38 µs`）**、内置解码器路由矩阵、32 位无损数字前级以及 **20 项全链路音质/电源波纹/双端硬抖动一键体检优化中心** 浓缩进一个不到 2 MB 的纯原生工作站里——**免费开源、零运行库依赖**，装上就能直接出声。
 
-电脑和嵌入式设备都能装：**Windows（x64 / 32 位 ASIO / ARM64）、macOS（Apple 芯片 / Intel 通用）、Linux（x86_64 / ARM64 树莓派）**。从桌面 2.0 监听、客厅 5.1 / 7.1.4 / 9.1.6 全景声家庭影院，到 32 / 64 通道大型录音棚系统，一套软件全部打通，并已内置与 **[视界 MPV](https://github.com/sunweike/VisionMPV)** 的本机前级音量直连控制。
+电脑和嵌入式设备都能装：**Windows（x64 / 32 位 ASIO / ARM64）、macOS（Apple 芯片 / Intel 通用）、Linux（x86_64 / ARM64 树莓派）**。从桌面 2.0 监听、客厅 5.1 / 7.1.4 / 9.1.6 全景声家庭影院，到 32 / 64 通道大型录音棚系统，一套软件全部打通，并已内置与 **[视界 MPV](https://github.com/sunweike/VisionMPV)** 的本机亚毫秒（`0.42 ms`）前级音量直连控制。
 
-> 当前发布版本：**v3.9.0**（Windows、macOS、Linux 五大架构同步更新，见 [下载](#下载)）。
+> 当前发布版本：**v3.9.2**（Windows、macOS、Linux 五大架构同步更新，见 [下载](#下载)）。
 
 ## 亮点
 
 | | |
 | --- | --- |
 | **告别 DVS 授权** | 原生虚拟声卡直出标准 AES67 24-bit 无损音频流（`RTP L24` + `PTPv2 / IEEE 1588` 硬件硅片锁相 + `SAP/SDP`），开箱兼容开启 AES67 的全系 Dante 解码器、功放及 RAVENNA / Q-SYS / Merging / Genelec UNIO / Neumann 网络音频硬件。 |
-| **简洁 / 专业双态界面** | 默认清爽 **「简洁模式」** 打开即用不眼花（音箱规格一键选 + 前级音量 + 12/16 路实时测箱电平桥），右上角一键无缝展开 **「专业模式」** 工程配置与 Bento 硬件遥测，全屏 4K 观影遮挡时界面自动 **0 FPS 零 CPU 开销**。 |
-| **12 项音质电源深度体检** | 内置独立 **「全链路音质 · 电源波纹 · 时钟与网卡深度体检中心」**，一键检测并自动优化 Windows 卓越性能满频、PCIe 插槽 ASPM 防休眠、多媒体发包限流、0.5ms 内核秒表、网卡流控/EEE/中断节流/1588 硬件戳，并 **1Hz 实时监测解码器晶振 `ppm` 电源波纹晃动、网线 CRC 物理错包与纯后级模拟底噪增益匹配**，每项均附通俗「白话科普」。 |
+| **简洁 / 专业双态与智能零耗** | 默认清爽 **「简洁模式」** 打开即用不眼花，右上角一键展开 **「专业模式」** 工程配置与四维硬件遥测；全屏 4K 观影遮挡时界面 **0 FPS 零开销**，最小化驻留托盘空闲时自动启用 **Eco 零耗变速箱（整机 CPU 仅 `~0.7%`，播放 `< 1ms` 秒切满血独占核）**。 |
+| **20 项全链路音质电源体检** | 内置独立 **「20 项全链路音质 · 电源波纹 · 双端硬抖动与网卡深度体检中心」**，一键检测并固化卓越性能满频、CPU 核心停泊防睡死、USB 防暂停、PCIe ASPM、MMCSS 优先级、0.5ms 内核秒表、网卡流控/EEE/中断节流/双端 1588 硅片硬件戳，并 **1Hz 实时监测解码器晶振 `ppm` 电源波纹、PC 网口 `1588 TXSTMP` 硬抖动、`1:1` 收发物理码率守恒与纯后级底噪增益匹配**。 |
 | **免装 Dante Controller** | 内置硬件路由与设备配置中心，自动发现局域网内多台解码器，直接在软件里改通道路由、改音箱名字、把解码器硬件缓冲设为 `1.0 / 2.0 / 5.0 / 10.0 ms` 写进闪存，甚至能给刚拆封的新解码器一键开启硬件 AES67 模式。 |
 | **全景声音箱智能对轨** | 独创 **「★ 按音箱名智能绑定 (MPV)」**：自动认出解码器里写着的中英文音箱名（如 `低音炮`、`侧环绕左`、`后天空右`），一键对齐视界 MPV / Dirac Live / 杜比全景声标准声道序，从 REAPER 等软件迁过来不用重新拔插卡农线。 |
 | **32-bit 数字前级与防削波** | 共享内存全程保留 **`+30.1 dBFS` 超大浮点余量**（包容 Dirac Live 房间校正峰值）；在 24-bit TPDF 抖动前完成 32 位浮点 `12 ms` 无损调音，配备 **纯后级安全上限锁（`0 ~ -24 dB`）** 与 **1ms 前瞻全声道联动防削波**（`<= -0.10 dBFS` 100% 比特直通零音染，大爆炸场面不破音、声像不漂移）。 |
@@ -56,12 +56,12 @@
 <td align="center"><b>一键切「专业模式」 · 1–64 路工程参数与 FPGA 实时遥测</b></td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/studio_health_power.png" alt="12 项全链路体检中心：电脑电源满频、PCIe 总线防休眠与一键优化"></td>
-<td width="50%"><img src="docs/studio_health_clock.png" alt="12 项全链路体检中心：解码器时钟电源波纹(ppm)监测、FPGA 余量与底噪增益诊断"></td>
+<td width="50%"><img src="docs/studio_health_power.png" alt="20 项全链路体检中心：电源满频锁核、PCIe 总线防休眠与硬实时调度一键固化"></td>
+<td width="50%"><img src="docs/studio_health_clock.png" alt="20 项全链路体检中心：解码器时钟电源波纹(ppm)、PC 网口 1588 发送硬抖动与 1:1 码率守恒"></td>
 </tr>
 <tr>
-<td align="center"><b>12 项深度体检 · 电源锁频 / PCIe / 网卡直通一键调优</b></td>
-<td align="center"><b>时钟电源波纹 (ppm) 1Hz 监测 · 蓄水池余量与底噪白话科普</b></td>
+<td align="center"><b>20 项深度体检 · 电源满频锁核 / PCIe / 网卡直通一键固化</b></td>
+<td align="center"><b>双端 1588 硅片硬抖动 · 时钟电源波纹 (ppm) 与 1:1 码率守恒</b></td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/studio_v35_router.png" alt="内置解码器路由与硬件配置中心：免安装 Dante Controller"></td>
@@ -77,7 +77,7 @@
 
 | 平台 | 状态 | 安装包 | 说明 |
 | --- | --- | --- | --- |
-| Windows 10 / 11 x64 | 正式版 | [单文件安装版 `.exe` / 便携 `.zip`](#下载) | 功能最全：原生暗黑双态工作站 + 12 项音质电源一键体检，同时内置并自动注册 **64 位 + 32 位双架构 ASIO 驱动** |
+| Windows 10 / 11 x64 | 正式版 | [单文件安装版 `.exe` / 便携 `.zip`](#下载) | 功能最全：原生暗黑双态工作站 + 20 项音质电源一键体检，同时内置并自动注册 **64 位 + 32 位双架构 ASIO 驱动** |
 | Windows 11 ARM64 | 正式版 | [单文件安装版 `.exe` / 便携 `.zip`](#下载) | 骁龙 Snapdragon X 等 ARM 电脑原生编译，无转译损耗 |
 | macOS 12–15+（Apple 芯片 & Intel） | 正式版 | [Universal2 通用安装包 `.pkg`](#下载) | 纯用户态 CoreAudio HAL 虚拟多声道声卡驱动（无需关 SIP），含 `.app` 启动器与内置暗黑 Web 工作站 |
 | Linux x86_64（`amd64`） | 正式版 | [Ubuntu/Debian `.deb` / 通用 `.tar.gz`](#下载) | `SCHED_FIFO` 硬实时守护引擎 + PipeWire / PulseAudio 虚拟多声道声卡桥接 |
@@ -88,8 +88,8 @@
 <details open>
 <summary><b>硬实时网络音频引擎与 IEEE 1588 硬件锁相</b></summary>
 
-- **纳秒/微秒级发包精度**：Windows 采用 **IEEE 1588 网卡硅片硬件时间戳** + `0.5 ms` 亚毫秒内核秒表 + Win11 `EcoQoS` 防节流豁免 + 高性能 P 核主线程物理隔离 + SSE2 SIMD 向量化音频管线（4K 全屏观影实测发端 `P50 = 0.00 µs / P99 = 0.00 µs`，解码器 FPGA 收包抖动仅 `20.83 µs`）；macOS 采用 Mach `THREAD_TIME_CONSTRAINT_POLICY`；Linux 采用 `SCHED_FIFO` + `clock_nanosleep`。
-- **二阶临界阻尼 PTPv2 从时钟**：7 点中值去毛刺滤波 + PI 锁相环自动跟随解码器硬件主时钟，无主时钟时平滑自由运行，主时钟上线无缝切锁不爆音。
+- **纳秒/亚微秒级物理网口发包精度**：Windows 采用 **预装瞬发架构 + 双套接字 IEEE 1588 网卡硅片收发双硬件时间戳（`RXSTMP + TXSTMP`）** + 全栈双向大核亲和力屏蔽 + Win11 `EcoQoS` 防节流豁免 + SSE2 SIMD 向量化音频管线（Intel I210 物理网口实测发端 `P50 = 0.38 µs / P99 = 8.38 µs`，解码器 FPGA 收包抖动仅 `20.8 ~ 41.7 µs`）；macOS 采用 Mach `THREAD_TIME_CONSTRAINT_POLICY`；Linux 采用 `SCHED_FIFO` + `clock_nanosleep`。
+- **0.5 秒 OLS 瞬锁二阶 PTPv2 从时钟**：开机 5 包最小二乘晶振频偏瞬锁 + 中值去毛刺滤波 + PI 锁相环自动跟随解码器硬件主时钟，无主时钟时平滑自由运行，主时钟上线无缝切锁不爆音。
 - **自动 MTU 防分片**：支持 `48 kHz / 96 kHz`、`1 ms / 250 µs / 125 µs` 发包周期，多声道自动拆分为每流最多 8 通道（单包 `<= 1440 B`），千兆直连或普通家用交换机均稳定零丢包。
 
 </details>
@@ -115,9 +115,9 @@
 
 前往 **[GitHub Releases 发布页](https://github.com/sunweike/aes67-virtual-asio/releases/latest)** 下载对应系统的最新版本：
 
-- **Windows（推荐单文件安装版）**：下载 **`AES67-Virtual-Soundcard-Studio-Setup-v3.9.0-win-x64.exe`**（ARM 电脑下载 `win-arm64.exe`），双击点 **「立即一键安装」**——自动完成程序安装、64/32 位 ASIO 驱动注册、桌面快捷方式创建与开机静默自启。喜欢绿色免安装的用户也可下载 `Portable-v3.9.0-win-x64.zip`。
-- **macOS（Apple 芯片与 Intel 通用）**：下载并双击安装 **`AES67-Virtual-Soundcard-Studio-v3.9.0-macos-universal.pkg`**，安装器会自动部署 CoreAudio 虚拟声卡驱动并刷新系统音频服务；随后在「应用程序」中打开 `AES67 Virtual Soundcard Studio.app` 即可打开控制台。
-- **Linux（Ubuntu / Debian / 树莓派）**：下载对应架构的 `.deb` 包执行 `sudo dpkg -i aes67-virtual-soundcard_3.9.0_linux_amd64.deb`（ARM64 下载 `arm64.deb`，其他发行版下载 `.tar.gz`），启用 `systemctl --user enable --now aes67-studio` 后浏览器打开 `http://127.0.0.1:18670/`。
+- **Windows（推荐单文件安装版）**：下载 **`AES67-Virtual-Soundcard-Studio-Setup-v3.9.2-win-x64.exe`**（ARM 电脑下载 `win-arm64.exe`），双击点 **「立即一键安装」**——自动完成程序安装、64/32 位 ASIO 驱动注册、桌面快捷方式创建与开机静默自启。喜欢绿色免安装的用户也可下载 `Portable-v3.9.2-win-x64.zip`。
+- **macOS（Apple 芯片与 Intel 通用）**：下载并双击安装 **`AES67-Virtual-Soundcard-Studio-v3.9.2-macos-universal.pkg`**，安装器会自动部署 CoreAudio 虚拟声卡驱动并刷新系统音频服务；随后在「应用程序」中打开 `AES67 Virtual Soundcard Studio.app` 即可打开控制台。
+- **Linux（Ubuntu / Debian / 树莓派）**：下载对应架构的 `.deb` 包执行 `sudo dpkg -i aes67-virtual-soundcard_3.9.2_linux_amd64.deb`（ARM64 下载 `arm64.deb`，其他发行版下载 `.tar.gz`），启用 `systemctl --user enable --now aes67-studio` 后浏览器打开 `http://127.0.0.1:18670/`。
 
 ### 三步出声
 
@@ -130,11 +130,11 @@
 每个安装包的 SHA-256 校验值均随附在发布页的 `SHA256SUMS.txt` 中，下载后可在终端核对：
 
 ```powershell
-Get-FileHash .\AES67-Virtual-Soundcard-Studio-Setup-v3.9.0-win-x64.exe -Algorithm SHA256
+Get-FileHash .\AES67-Virtual-Soundcard-Studio-Setup-v3.9.2-win-x64.exe -Algorithm SHA256
 ```
 
 ```bash
-shasum -a 256 ~/Downloads/AES67-Virtual-Soundcard-Studio-v3.9.0-macos-universal.pkg
+shasum -a 256 ~/Downloads/AES67-Virtual-Soundcard-Studio-v3.9.2-macos-universal.pkg
 ```
 
 ## 源码编译
@@ -143,15 +143,15 @@ shasum -a 256 ~/Downloads/AES67-Virtual-Soundcard-Studio-v3.9.0-macos-universal.
 
 ```powershell
 # Windows (MSYS2 UCRT64 / MINGW32 / CLANG64)
-powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Arch x64 -Version 3.9.0
+powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Arch x64 -Version 3.9.2
 ```
 
 ```bash
 # macOS Universal2 (.driver + .app + .pkg)
-./macos/build_macos_pkg.sh 3.9.0
+./macos/build_macos_pkg.sh 3.9.2
 
 # Linux amd64 / arm64 (.deb + .tar.gz)
-./linux/build_linux_packages.sh amd64 3.9.0
+./linux/build_linux_packages.sh amd64 3.9.2
 ```
 
 ## Star History

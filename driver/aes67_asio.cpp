@@ -5,6 +5,9 @@
 #include <olectl.h>
 #include <avrt.h>
 #include <mmsystem.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -85,6 +88,25 @@ static inline float read_asio_sample_as_f32(const uint8_t *buf, long i, int fmt,
 static size_t bytes_per_asio_sample(int fmt) {
     if (fmt == AES67_ASIO_FMT_INT24) return 3;
     return 4; /* Float32LSB or Int32LSB */
+}
+
+static const char *asio_role_tag(long total_ch, long ch) {
+    static const char *const r2[2]   = {"FL", "FR"};
+    static const char *const r6[6]   = {"FL", "FR", "FC", "LFE", "SL", "SR"};
+    static const char *const r8[8]   = {"FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"};
+    static const char *const r10[10] = {"FL", "FR", "FC", "LFE", "SL", "SR", "TFL", "TFR", "TBL", "TBR"};
+    static const char *const r12[12] = {"FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR", "TFL", "TFR", "TBL", "TBR"};
+    static const char *const r16[16] = {"FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR", "FWL", "FWR", "TFL", "TFR", "TSL", "TSR", "TBL", "TBR"};
+    if (ch < 0 || ch >= total_ch) return NULL;
+    switch (total_ch) {
+    case 2:  return r2[ch];
+    case 6:  return r6[ch];
+    case 8:  return r8[ch];
+    case 10: return r10[ch];
+    case 12: return r12[ch];
+    case 16: return r16[ch];
+    default: return NULL;
+    }
 }
 
 static ASIOSampleType asio_type_for_fmt(int fmt) {
@@ -408,7 +430,11 @@ public:
         }
         info->channelGroup = info->channel / ch_pf;
         info->type = asio_type_for_fmt(sample_fmt_);
-        snprintf(info->name, sizeof(info->name), "AES67 Out %02ld", info->channel + 1);
+        const char *role = asio_role_tag(max_ch, info->channel);
+        if (role)
+            snprintf(info->name, sizeof(info->name), "%02ld %s (AES67)", info->channel + 1, role);
+        else
+            snprintf(info->name, sizeof(info->name), "AES67 Out %02ld", info->channel + 1);
         return ASE_OK;
     }
 
@@ -541,9 +567,22 @@ private:
         DWORD task_idx = 0;
         HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
         if (avrt)
-            AvSetMmThreadPriority(avrt, AVRT_PRIORITY_HIGH);
+            AvSetMmThreadPriority(avrt, AVRT_PRIORITY_CRITICAL);
         else
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+        /* Shield the dedicated AES67 Hard-RT TX core so our Priority-26 ASIO/VST3 callback never preempts it! */
+        if (shm_) {
+            int tx_core = shm_->tx_core_id;
+            if (tx_core >= 1 && tx_core < (int)(sizeof(DWORD_PTR) * 8)) {
+                DWORD_PTR proc_mask = 0, sys_mask = 0;
+                if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+                    DWORD_PTR shield_mask = proc_mask & ~((DWORD_PTR)1ULL << tx_core);
+                    if (shield_mask != 0)
+                        SetThreadAffinityMask(GetCurrentThread(), shield_mask);
+                }
+            }
+        }
 
         const size_t half_bytes = (size_t)buffer_size_ * bytes_per_asio_sample(sample_fmt_);
         const int64_t target_fill = (int64_t)buffer_size_ * (int64_t)cushion_blocks();
@@ -621,6 +660,54 @@ private:
 
                 if (identity_f32) {
                     const size_t tail_zero_bytes = (size_t)(total_ch - num_active_ch_) * sizeof(float);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                    const __m128 vmax = _mm_set1_ps(32.0f);
+                    const __m128 vmin = _mm_set1_ps(-32.0f);
+                    const __m128i vexp = _mm_set1_epi32(0x7F800000);
+                    long i = 0;
+                    for (; i + 3 < buffer_size_; i += 4) {
+                        float *d0 = &shm_->ring[((int)((wf + i + 0) & AES67VSC_RING_MASK)) * AES67VSC_MAX_CHANNELS];
+                        float *d1 = &shm_->ring[((int)((wf + i + 1) & AES67VSC_RING_MASK)) * AES67VSC_MAX_CHANNELS];
+                        float *d2 = &shm_->ring[((int)((wf + i + 2) & AES67VSC_RING_MASK)) * AES67VSC_MAX_CHANNELS];
+                        float *d3 = &shm_->ring[((int)((wf + i + 3) & AES67VSC_RING_MASK)) * AES67VSC_MAX_CHANNELS];
+                        for (int c = 0; c < num_active_ch_; c++) {
+                            __m128 vf = _mm_loadu_ps(((const float *)buf_ptrs_[c][idx]) + i);
+                            __m128i vi = _mm_castps_si128(vf);
+                            __m128i vbad = _mm_cmpeq_epi32(_mm_and_si128(vi, vexp), vexp);
+                            int bmask = _mm_movemask_ps(_mm_castsi128_ps(vbad));
+                            if (bmask) {
+                                nan_cnt += (bmask & 1) + ((bmask >> 1) & 1) + ((bmask >> 2) & 1) + ((bmask >> 3) & 1);
+                                vf = _mm_andnot_ps(_mm_castsi128_ps(vbad), vf);
+                            }
+                            vf = _mm_min_ps(_mm_max_ps(vf, vmin), vmax);
+                            alignas(16) float tmp[4];
+                            _mm_store_ps(tmp, vf);
+                            d0[c] = tmp[0];
+                            d1[c] = tmp[1];
+                            d2[c] = tmp[2];
+                            d3[c] = tmp[3];
+                        }
+                        if (tail_zero_bytes > 0) {
+                            memset(d0 + num_active_ch_, 0, tail_zero_bytes);
+                            memset(d1 + num_active_ch_, 0, tail_zero_bytes);
+                            memset(d2 + num_active_ch_, 0, tail_zero_bytes);
+                            memset(d3 + num_active_ch_, 0, tail_zero_bytes);
+                        }
+                    }
+                    for (; i < buffer_size_; i++) {
+                        int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
+                        float *dst = &shm_->ring[ridx * AES67VSC_MAX_CHANNELS];
+                        for (int c = 0; c < num_active_ch_; c++) {
+                            float v = ((const float *)buf_ptrs_[c][idx])[i];
+                            if (!isfinite(v)) { nan_cnt++; v = 0.0f; }
+                            else if (v > 32.0f) v = 32.0f;
+                            else if (v < -32.0f) v = -32.0f;
+                            dst[c] = v;
+                        }
+                        if (tail_zero_bytes > 0)
+                            memset(dst + num_active_ch_, 0, tail_zero_bytes);
+                    }
+#else
                     for (long i = 0; i < buffer_size_; i++) {
                         int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
                         float *dst = &shm_->ring[ridx * AES67VSC_MAX_CHANNELS];
@@ -634,6 +721,7 @@ private:
                         if (tail_zero_bytes > 0)
                             memset(dst + num_active_ch_, 0, tail_zero_bytes);
                     }
+#endif
                 } else {
                     for (long i = 0; i < buffer_size_; i++) {
                         int ridx = (int)((wf + i) & AES67VSC_RING_MASK);
